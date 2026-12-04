@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import os
 import random
 import time
 import datetime
@@ -33,15 +34,14 @@ ALBUMS = {}
 
 # ================== ULTRA-FAST ASYNC SQLITE (WAL MODE) ==================
 async def init_db():
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute("PRAGMA journal_mode=WAL;")
         await db.execute("PRAGMA synchronous=NORMAL;")
         await db.execute('''CREATE TABLE IF NOT EXISTS users (
                             user_id TEXT PRIMARY KEY,
                             alias TEXT,
-                            media_count INTEGER,
-                            level INTEGER,
-                            honor TEXT,
+                            media_count INTEGER DEFAULT 0,
                             banned INTEGER DEFAULT 0,
                             last_active REAL,
                             streak_count INTEGER DEFAULT 0,
@@ -50,15 +50,11 @@ async def init_db():
         await db.commit()
     logging.info("Async SQLite Database (WAL Mode) Initialized.")
 
-def get_honor(level: int) -> str:
-    ranks = {1: "Beginner 🔰", 2: "Pro 🌟", 3: "Veteran 🏆", 4: "Master 👑"}
-    return ranks.get(level, "Legend 💎")
-
 async def ensure_user(user_id_str: str, first_name: str):
     safe_name = html.escape(first_name or "Anonymous")
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute(
-            "SELECT alias, media_count, level, honor, banned, streak_count, last_active_date FROM users WHERE user_id=?",
+            "SELECT alias, media_count, banned, streak_count, last_active_date FROM users WHERE user_id=?",
             (user_id_str,)
         ) as cursor:
             user = await cursor.fetchone()
@@ -67,34 +63,35 @@ async def ensure_user(user_id_str: str, first_name: str):
             alias = f"{random.choice(NAME_EMOJIS)} {safe_name}"
             current_time = time.time()
             await db.execute(
-                "INSERT INTO users (user_id, alias, media_count, level, honor, banned, last_active) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id_str, alias, 0, 1, "Beginner 🔰", 0, current_time)
+                "INSERT INTO users (user_id, alias, media_count, banned, last_active) VALUES (?, ?, ?, ?, ?)",
+                (user_id_str, alias, 0, 0, current_time)
             )
             await db.commit()
-            user = (alias, 0, 1, "Beginner 🔰", 0, 0, "")
+            user = (alias, 0, 0, 0, "")
             logging.info(f"New User Registered: {alias}")
 
     return {
-        "alias": html.escape(user[0]), "media_count": user[1], "level": user[2],
-        "honor": user[3], "banned": bool(user[4]),
-        "streak_count": user[5], "last_active_date": user[6]
+        "alias": user[0],
+        "media_count": user[1] or 0,
+        "banned": bool(user[2]),
+        "streak_count": user[3] or 0,
+        "last_active_date": user[4] or ""
     }
 
 async def update_user_activity(user_id_str: str):
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute(
-            "SELECT media_count, level, streak_count, last_active_date FROM users WHERE user_id=?",
+            "SELECT media_count, streak_count, last_active_date FROM users WHERE user_id=?",
             (user_id_str,)
         ) as cursor:
             user = await cursor.fetchone()
 
         if not user:
-            return False, 1
+            return
 
-        new_count = user[0] + 1
-        new_level = user[1]
-        streak_count = user[2]
-        last_date_str = user[3]
+        new_count = (user[0] or 0) + 1
+        streak_count = user[1] or 0
+        last_date_str = user[2] or ""
 
         today_str = datetime.date.today().strftime("%Y-%m-%d")
         yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
@@ -104,18 +101,11 @@ async def update_user_activity(user_id_str: str):
         elif last_date_str != today_str:
             streak_count = 1
 
-        level_up = False
-        if new_count % 100 == 0:
-            new_level += 1
-            level_up = True
-
-        new_honor = get_honor(new_level)
         await db.execute(
-            "UPDATE users SET media_count=?, level=?, honor=?, last_active=?, streak_count=?, last_active_date=? WHERE user_id=?",
-            (new_count, new_level, new_honor, time.time(), streak_count, today_str, user_id_str)
+            "UPDATE users SET media_count=?, last_active=?, streak_count=?, last_active_date=? WHERE user_id=?",
+            (new_count, time.time(), streak_count, today_str, user_id_str)
         )
         await db.commit()
-        return level_up, new_level
 
 async def get_stats():
     async with aiosqlite.connect(DB_FILE) as db:
@@ -277,8 +267,6 @@ async def button_handler(call: CallbackQuery):
         text = (
             f"👤 <b>Your Profile</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"<b>Alias:</b> {u_data['alias']}\n"
-            f"<b>Honor:</b> {u_data['honor']}\n"
-            f"<b>Level:</b> {u_data['level']}\n"
             f"<b>Streak:</b> 🔥 {u_data['streak_count']} Days\n"
             f"<b>Sent:</b> {u_data['media_count']}\n━━━━━━━━━━━━━━━━━━"
         )
@@ -318,16 +306,11 @@ async def handle_media(message: Message):
     if user["banned"]:
         return
 
-    level_up, new_level = await update_user_activity(user_id_str)
-    if level_up:
-        try:
-            await message.answer(f"🎉 <b>LEVEL UP!</b>\n🔼 Level: {new_level}")
-        except Exception:
-            pass
+    await update_user_activity(user_id_str)
 
     fresh_user = await ensure_user(user_id_str, first_name)
     streak_display = f" 🔥 {fresh_user['streak_count']}" if fresh_user['streak_count'] > 0 else ""
-    header_text = f"<b>{fresh_user['alias']}</b>{streak_display}\n🎖 <i>{fresh_user['honor']} (Lvl {fresh_user['level']})</i>\n"
+    header_text = f"<b>{fresh_user['alias']}</b>{streak_display}\n"
 
     # --- 1. TEXT ---
     if message.text:
