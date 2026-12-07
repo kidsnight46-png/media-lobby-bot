@@ -490,15 +490,15 @@ async def start_info(message: Message):
         if remaining == 0:
             welcome_text = (
                 f"👋 <b>Welcome, {u_data['alias']}!</b>\n\n"
-                f"⏳ Your <b>10 IPCam videos</b> have been sent for Admin review.\n"
+                f"⏳ Your <b>10 boys videos</b> have been sent for Admin review.\n"
                 f"You will automatically enter the Lobby once approved."
             )
         else:
             welcome_text = (
                 f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}!</b>\n\n"
                 f"🔐 <b>VERIFICATION REQUIRED — ONLY IPCAM</b>\n"
-                f"To join the Lobby, please send <b>{remaining} videos (ONLY IPCam)</b>.\n\n"
-                f"⚠️ <b>Note:</b> Only IPCam videos are accepted. Once Admin approves, you will be added to the Lobby!"
+                f"To join the Lobby, please send <b>{remaining} 10 boys videos </b>.\n\n"
+                f"⚠️ <b>Note:</b>  videos are accepted. Once Admin approves, you will be added to the Lobby!"
             )
         try:
             await message.answer_photo(WELCOME_IMAGE, caption=welcome_text)
@@ -579,7 +579,7 @@ async def button_handler(call: CallbackQuery):
                     await bot.send_message(
                         int(target_id),
                         "❌ <b>Verification Rejected!</b>\n\n"
-                        "Please send <b>only IPCam video</b> (10 videos) to get approved into the Lobby."
+                        "Please send <b> boys video</b> (10 videos) to get approved into the Lobby."
                     )
                 except Exception:
                     pass
@@ -696,12 +696,12 @@ async def handle_media(message: Message):
                     current_count = (await c.fetchone())[0]
 
                 if current_count >= REQUIRED_VIDEOS:
-                    return await message.reply("⏳ Your 10 IPCam videos are already under Admin review. Please wait for approval.")
+                    return await message.reply("⏳ Your 10 videos are already under Admin review. Please wait for approval.")
 
                 # Sirf Video allow hai (Text ya Photo nahi)
                 if not message.video:
                     rem = REQUIRED_VIDEOS - current_count
-                    return await message.reply(f"⚠️ Please send <b>ONLY IPCam videos</b> ({rem} videos remaining).")
+                    return await message.reply(f"⚠️ Please send <b> videos</b> ({rem} videos remaining).")
 
                 file_id = message.video.file_id
                 raw_caption = html.escape(message.caption or "")
@@ -715,8 +715,8 @@ async def handle_media(message: Message):
 
                 if new_count < REQUIRED_VIDEOS:
                     return await message.reply(
-                        f"✅ <b>{new_count}/{REQUIRED_VIDEOS}</b> IPCam video received! "
-                        f"Send <b>{REQUIRED_VIDEOS - new_count}</b> more (ONLY IPCam)."
+                        f"✅ <b>{new_count}/{REQUIRED_VIDEOS}</b>  video received! "
+                        f"Send <b>{REQUIRED_VIDEOS - new_count}</b> more (video)."
                     )
 
                 # 10 videos complete -> Direct Admin ko Main Bot mein bhejein
@@ -740,7 +740,7 @@ async def handle_media(message: Message):
                 await bot.send_message(
                     chat_id=int(ADMIN_ID),
                     text=(
-                        f"🆕 <b>NEW USER VERIFICATION (ONLY IPCAM)</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        f"🆕 <b>NEW USER VERIFICATION (only boys)</b>\n━━━━━━━━━━━━━━━━━━\n"
                         f"👤 <b>Alias:</b> {user['alias']}\n"
                         f"🆔 <b>User ID:</b> <code>{user_id_str}</code>\n"
                         f"🎥 <b>Videos:</b> {len(all_videos)}/{REQUIRED_VIDEOS}\n━━━━━━━━━━━━━━━━━━\n"
@@ -749,7 +749,7 @@ async def handle_media(message: Message):
                     reply_markup=review_kb
                 )
                 await message.reply(
-                    "✅ <b>10/10 IPCam videos received!</b>\n"
+                    "✅ <b>10/10  videos received!</b>\n"
                     "Your videos have been sent to Admin for review. Once approved, you will enter the Lobby."
                 )
             except Exception as e:
