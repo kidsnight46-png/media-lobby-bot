@@ -1,5 +1,4 @@
 import asyncio
-from collections import defaultdict
 import html
 import logging
 import os
@@ -20,20 +19,31 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN = "9205567853:AAHWFirEF9-i9kfBt4oY0ElN0DpEdJAqcJU"
+BOT_TOKEN = "8741960619:AAELdUsqCxr82JwAYHcTagfKZu9z08SuqyE"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
-REQUIRED_VIDEOS = 10
 
 NAME_EMOJIS = ["🦊", "🐯", "🐶", "🐼", "🦁", "🐰", "🦄", "🐉", "🦉", "🐙", "🦅", "🐺"]
+
+# ================== SAFE RATE LIMIT SETTINGS ==================
+USER_COOLDOWN = 5.0       # Normal users: 1 message/album every 5 seconds
+VIP_COOLDOWN = 2.0        # VIP users: 1 message/album every 2 seconds
+BATCH_SIZE = 15           # Max 15 text/single media sends per batch
+BATCH_DELAY = 1.2         # Pause between batches (seconds)
+ALBUM_BATCH_SIZE = 5      # Smaller batch for albums (heavier on Telegram API)
+ALBUM_BATCH_DELAY = 1.6   # Pause between album batches (seconds)
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 
-broadcast_semaphore = asyncio.Semaphore(25)
+broadcast_semaphore = asyncio.Semaphore(15)
+BROADCAST_QUEUE: asyncio.Queue = asyncio.Queue()
+GLOBAL_FLOOD_UNTIL = 0.0
+
 ALBUMS = {}
-USER_LOCKS = defaultdict(asyncio.Lock)
+REJECTED_ALBUMS = {}
+USER_LAST_MSG = {}
 WAITING_ALIAS = set()
 
 # ================== ULTRA-FAST ASYNC SQLITE (WAL MODE) ==================
@@ -48,31 +58,20 @@ async def init_db():
                             media_count INTEGER DEFAULT 0,
                             banned INTEGER DEFAULT 0,
                             last_active REAL,
-                            approved INTEGER DEFAULT 0,
-                            vip INTEGER DEFAULT 0
+                            vip INTEGER DEFAULT 0,
+                            blocked_bot INTEGER DEFAULT 0
                         )''')
-        # Purane users ke liye automatic migration
-        try:
-            await db.execute("ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 1")
-        except Exception:
-            pass
-        try:
-            await db.execute("ALTER TABLE users ADD COLUMN vip INTEGER DEFAULT 0")
-        except Exception:
-            pass
+        # Safe migrations for existing database
+        for col_sql in [
+            "ALTER TABLE users ADD COLUMN vip INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN blocked_bot INTEGER DEFAULT 0",
+        ]:
+            try:
+                await db.execute(col_sql)
+            except Exception:
+                pass
 
-        # Admin hamesha approved rahega
-        await db.execute("UPDATE users SET approved=1 WHERE user_id=?", (ADMIN_ID,))
-
-        # New users ki 10 pending IPCam videos store karne ka table
-        await db.execute('''CREATE TABLE IF NOT EXISTS pending_videos (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            user_id TEXT,
-                            file_id TEXT,
-                            caption TEXT
-                        )''')
-
-        # Reply system ke liye message mapping table
+        # Message mapping table for cross-chat reply support
         await db.execute('''CREATE TABLE IF NOT EXISTS message_map (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             broadcast_id TEXT,
@@ -83,7 +82,7 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_map_chat_msg ON message_map(chat_id, message_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_map_bid ON message_map(broadcast_id)")
 
-        # 7 din se purani reply mappings clean karein taake DB hamesha fast rahe
+        # Clean up reply mappings older than 7 days to keep DB fast
         cutoff = time.time() - (7 * 86400)
         await db.execute("DELETE FROM message_map WHERE created_at < ?", (cutoff,))
         await db.commit()
@@ -93,7 +92,7 @@ async def ensure_user(user_id_str: str, first_name: str):
     safe_name = html.escape(first_name or "Anonymous")
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute(
-            "SELECT alias, media_count, banned, approved, vip FROM users WHERE user_id=?",
+            "SELECT alias, media_count, banned, vip, COALESCE(blocked_bot, 0) FROM users WHERE user_id=?",
             (user_id_str,)
         ) as cursor:
             user = await cursor.fetchone()
@@ -101,21 +100,23 @@ async def ensure_user(user_id_str: str, first_name: str):
         if not user:
             alias = f"{random.choice(NAME_EMOJIS)} {safe_name}"
             current_time = time.time()
-            is_approved = 1 if user_id_str == ADMIN_ID else 0
             await db.execute(
-                "INSERT INTO users (user_id, alias, media_count, banned, last_active, approved, vip) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id_str, alias, 0, 0, current_time, is_approved, 0)
+                "INSERT INTO users (user_id, alias, media_count, banned, last_active, vip, blocked_bot) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id_str, alias, 0, 0, current_time, 0, 0)
             )
             await db.commit()
-            user = (alias, 0, 0, is_approved, 0)
-            logging.info(f"New User Registered: {alias} (Approved: {is_approved})")
+            user = (alias, 0, 0, 0, 0)
+            logging.info(f"New User Registered: {alias}")
+        elif user[4] == 1:
+            # User restarted/messaged the bot again -> mark reachable
+            await db.execute("UPDATE users SET blocked_bot=0 WHERE user_id=?", (user_id_str,))
+            await db.commit()
 
     return {
         "alias": user[0],
         "media_count": user[1] or 0,
         "banned": bool(user[2]),
-        "approved": bool(user[3]),
-        "vip": bool(user[4])
+        "vip": bool(user[3])
     }
 
 def format_header(alias: str, is_vip: bool) -> str:
@@ -138,19 +139,29 @@ async def update_user_activity(user_id_str: str, increment: int = 1):
         )
         await db.commit()
 
+async def mark_users_blocked(user_ids: list):
+    if not user_ids:
+        return
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.executemany(
+            "UPDATE users SET blocked_bot=1 WHERE user_id=?",
+            [(u_id,) for u_id in set(user_ids)]
+        )
+        await db.commit()
+
 async def get_stats():
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute("SELECT COUNT(*) FROM users") as c:
             total = (await c.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM users WHERE banned=0 AND approved=1") as c:
+        async with db.execute("SELECT COUNT(*) FROM users WHERE banned=0 AND COALESCE(blocked_bot, 0)=0") as c:
             active = (await c.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM users WHERE banned=0 AND approved=0") as c:
-            pending = (await c.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE banned=1") as c:
             banned = (await c.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE vip=1") as c:
             vips = (await c.fetchone())[0]
-    return total, active, pending, banned, vips
+        async with db.execute("SELECT COUNT(*) FROM users WHERE COALESCE(blocked_bot, 0)=1") as c:
+            blocked = (await c.fetchone())[0]
+    return total, active, banned, vips, blocked
 
 async def admin_action(user_id_str: str, action: str):
     async with aiosqlite.connect(DB_FILE) as db:
@@ -164,7 +175,7 @@ async def admin_action(user_id_str: str, action: str):
 
 # ================== REPLY MAPPING HELPERS ==================
 async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
-    """User ne jis message par reply kiya, uska har chat mein corresponding message_id nikalta hai."""
+    """Find corresponding message IDs across all lobby chats for a replied message."""
     if not replied_msg_id:
         return {}
     async with aiosqlite.connect(DB_FILE) as db:
@@ -209,8 +220,22 @@ def get_main_menu():
         ]
     ])
 
-# ================== ULTRA-FAST ASYNC BROADCASTER (WITH REPLY SUPPORT) ==================
+def check_user_cooldown(user_id_str: str, is_vip: bool) -> float:
+    """Returns remaining wait seconds, or 0 if allowed."""
+    if user_id_str == ADMIN_ID:
+        return 0.0
+    limit = VIP_COOLDOWN if is_vip else USER_COOLDOWN
+    now = time.time()
+    last = USER_LAST_MSG.get(user_id_str, 0.0)
+    remaining = limit - (now - last)
+    if remaining > 0:
+        return remaining
+    USER_LAST_MSG[user_id_str] = now
+    return 0.0
+
+# ================== RATE-LIMITED ASYNC BROADCASTER ==================
 async def safe_send(chat_id: int, func, reply_to_id: int = None, **kwargs):
+    global GLOBAL_FLOOD_UNTIL
     async with broadcast_semaphore:
         call_kwargs = dict(kwargs)
         if reply_to_id:
@@ -219,37 +244,57 @@ async def safe_send(chat_id: int, func, reply_to_id: int = None, **kwargs):
                 allow_sending_without_reply=True
             )
         for _ in range(3):
+            # Respect global flood cooldown if triggered
+            now = time.time()
+            if GLOBAL_FLOOD_UNTIL > now:
+                await asyncio.sleep(GLOBAL_FLOOD_UNTIL - now)
+
             try:
                 res = await func(chat_id=chat_id, **call_kwargs)
-                return str(chat_id), res
+                return str(chat_id), res, False
             except TelegramRetryAfter as e:
-                await asyncio.sleep(e.retry_after)
-            except (TelegramForbiddenError, TelegramBadRequest):
-                return str(chat_id), None
+                wait_time = e.retry_after + 1
+                GLOBAL_FLOOD_UNTIL = max(GLOBAL_FLOOD_UNTIL, time.time() + wait_time)
+                logging.warning(f"FloodWait hit! Pausing {wait_time}s...")
+                await asyncio.sleep(wait_time)
+            except TelegramForbiddenError:
+                # User blocked the bot or account deactivated
+                return str(chat_id), None, True
+            except TelegramBadRequest as e:
+                err_msg = str(e).lower()
+                if "chat not found" in err_msg or "user is deactivated" in err_msg:
+                    return str(chat_id), None, True
+                return str(chat_id), None, False
             except Exception as e:
                 logging.error(f"Send Error ({chat_id}): {e}")
                 await asyncio.sleep(1)
-        return str(chat_id), None
+        return str(chat_id), None, False
 
-async def broadcast_to_lobby(
+async def execute_broadcast(
     sender_id_str: str,
     func,
     origin_msg_ids: list = None,
     reply_map: dict = None,
+    is_album: bool = False,
     **kwargs
 ):
     async with aiosqlite.connect(DB_FILE) as db:
-        async with db.execute("SELECT user_id FROM users WHERE banned=0 AND approved=1") as cursor:
+        async with db.execute(
+            "SELECT user_id FROM users WHERE banned=0 AND COALESCE(blocked_bot, 0)=0"
+        ) as cursor:
             users_list = await cursor.fetchall()
 
     b_id = uuid.uuid4().hex
     now = time.time()
     mapped_rows = []
+    blocked_ids = []
 
-    # Sender ka apna message map karein taake koi us par reply kare toh sender ko bhi reply dikhe
     if origin_msg_ids:
         for m_id in origin_msg_ids:
             mapped_rows.append((b_id, sender_id_str, m_id, now))
+
+    batch_size = ALBUM_BATCH_SIZE if is_album else BATCH_SIZE
+    batch_delay = ALBUM_BATCH_DELAY if is_album else BATCH_DELAY
 
     tasks = []
     results = []
@@ -261,16 +306,18 @@ async def broadcast_to_lobby(
         target_reply_id = reply_map.get(u_id_str) if reply_map else None
         tasks.append(safe_send(int(u_id), func, reply_to_id=target_reply_id, **kwargs))
 
-        if len(tasks) >= 25:
+        if len(tasks) >= batch_size:
             results.extend(await asyncio.gather(*tasks))
             tasks = []
-            await asyncio.sleep(1)
+            await asyncio.sleep(batch_delay)
 
     if tasks:
         results.extend(await asyncio.gather(*tasks))
 
-    # Har recipient ko jo message gaya, uska message_id save karein
-    for chat_id_str, res in results:
+    for chat_id_str, res, is_blocked in results:
+        if is_blocked:
+            blocked_ids.append(chat_id_str)
+            continue
         if not res:
             continue
         if isinstance(res, list):
@@ -279,8 +326,41 @@ async def broadcast_to_lobby(
         elif hasattr(res, "message_id"):
             mapped_rows.append((b_id, chat_id_str, res.message_id, now))
 
+    if blocked_ids:
+        await mark_users_blocked(blocked_ids)
     if mapped_rows:
         await save_message_mappings(mapped_rows)
+
+async def enqueue_broadcast(
+    sender_id_str: str,
+    func,
+    origin_msg_ids: list = None,
+    reply_map: dict = None,
+    is_album: bool = False,
+    **kwargs
+):
+    await BROADCAST_QUEUE.put((sender_id_str, func, origin_msg_ids, reply_map, is_album, kwargs))
+
+async def broadcast_worker():
+    """Processes broadcasts sequentially so concurrent users never exceed Telegram limits."""
+    logging.info("Safe Rate-Limited Broadcast Worker Started.")
+    while True:
+        sender_id_str, func, origin_msg_ids, reply_map, is_album, kwargs = await BROADCAST_QUEUE.get()
+        try:
+            await execute_broadcast(
+                sender_id_str=sender_id_str,
+                func=func,
+                origin_msg_ids=origin_msg_ids,
+                reply_map=reply_map,
+                is_album=is_album,
+                **kwargs
+            )
+            # Small breather between consecutive queued broadcasts
+            await asyncio.sleep(0.5)
+        except Exception as e:
+            logging.error(f"Broadcast Worker Error: {e}")
+        finally:
+            BROADCAST_QUEUE.task_done()
 
 async def broadcast_album(group_id: str, sender_id_str: str, header_text: str, reply_to_msg_id: int = None):
     await asyncio.sleep(2.0)
@@ -299,35 +379,17 @@ async def broadcast_album(group_id: str, sender_id_str: str, header_text: str, r
             media_group.append(InputMediaVideo(media=item["file_id"], caption=caption))
 
     reply_map = await get_reply_map(sender_id_str, reply_to_msg_id) if reply_to_msg_id else {}
-    await broadcast_to_lobby(
+    await enqueue_broadcast(
         sender_id_str,
         bot.send_media_group,
         origin_msg_ids=origin_ids,
         reply_map=reply_map,
+        is_album=True,
         media=media_group
     )
 
-async def notify_approved_users(user_ids: list):
-    tasks = []
-    for u_id in user_ids:
-        tasks.append(safe_send(
-            int(u_id),
-            bot.send_message,
-            text=(
-                "🎉 <b>Approved! Welcome to the Media Lobby!</b>\n\n"
-                "You are now inside the Lobby. You can send and receive media freely."
-            ),
-            reply_markup=get_main_menu()
-        ))
-        if len(tasks) >= 25:
-            await asyncio.gather(*tasks)
-            tasks = []
-            await asyncio.sleep(1)
-    if tasks:
-        await asyncio.gather(*tasks)
-
 # ================== ADMIN PANEL COMMANDS ==================
-@dp.message(Command("users", "ban", "unban", "unbanall", "approveall", "vip", "unvip", "vips", "broadcast", "pin"))
+@dp.message(Command("users", "ban", "unban", "unbanall", "vip", "unvip", "vips", "broadcast", "pin"))
 async def admin_controls(message: Message):
     if str(message.from_user.id) != ADMIN_ID:
         return
@@ -336,11 +398,12 @@ async def admin_controls(message: Message):
     command = parts[0].lower()
 
     if command == "/users":
-        t, a, p, b, v = await get_stats()
+        t, a, b, v, blk = await get_stats()
         text = (
             f"📊 <b>BOT STATISTICS</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"👥 Total Users: {t}\n✅ Active (Approved): {a}\n"
-            f"👑 VIP Users: {v}\n⏳ Pending: {p}\n🚫 Banned: {b}\n━━━━━━━━━━━━━━━━━━"
+            f"👥 Total Users: {t}\n✅ Active (Reachable): {a}\n"
+            f"👑 VIP Users: {v}\n🚫 Banned: {b}\n🔕 Blocked Bot: {blk}\n"
+            f"📦 Broadcast Queue: {BROADCAST_QUEUE.qsize()}\n━━━━━━━━━━━━━━━━━━"
         )
         return await message.reply(text)
 
@@ -349,7 +412,7 @@ async def admin_controls(message: Message):
             async with db.execute("SELECT user_id, alias FROM users WHERE vip=1") as c:
                 vip_rows = await c.fetchall()
         if not vip_rows:
-            return await message.reply("👑 Abhi koi VIP user nahi hai.")
+            return await message.reply("👑 There are currently no VIP users.")
         lines = [f"• <b>{alias}</b> — <code>{u_id}</code>" for u_id, alias in vip_rows]
         return await message.reply(f"👑 <b>VIP USERS ({len(vip_rows)})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines))
 
@@ -362,40 +425,25 @@ async def admin_controls(message: Message):
             async with db.execute("SELECT alias FROM users WHERE user_id=?", (target_id,)) as c:
                 row = await c.fetchone()
             if not row:
-                return await message.reply(f"⚠️ User <code>{target_id}</code> database mein nahi mila (unhone abhi bot start nahi kiya).")
+                return await message.reply(f"⚠️ User <code>{target_id}</code> was not found in the database.")
 
             if command == "/vip":
-                await db.execute("UPDATE users SET vip=1, approved=1, last_active=? WHERE user_id=?", (time.time(), target_id))
-                await db.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
+                await db.execute("UPDATE users SET vip=1, last_active=? WHERE user_id=?", (time.time(), target_id))
                 await db.commit()
                 try:
                     await bot.send_message(
                         int(target_id),
                         "👑 <b>Congratulations! You are now a VIP Member!</b>\n\n"
-                        "Aapke har message par ab 👑 <b>[VIP]</b> badge show hoga.",
+                        "All of your messages will now display the 👑 <b>[VIP]</b> badge.",
                         reply_markup=get_main_menu()
                     )
                 except Exception:
                     pass
-                return await message.reply(f"👑 User <b>{row[0]}</b> (<code>{target_id}</code>) ab VIP ban gaya hai!")
+                return await message.reply(f"👑 User <b>{row[0]}</b> (<code>{target_id}</code>) is now a VIP member!")
             else:
                 await db.execute("UPDATE users SET vip=0 WHERE user_id=?", (target_id,))
                 await db.commit()
-                return await message.reply(f"✅ User <b>{row[0]}</b> (<code>{target_id}</code>) se VIP status hata diya gaya hai.")
-
-    if command == "/approveall":
-        async with aiosqlite.connect(DB_FILE) as db:
-            async with db.execute("SELECT user_id FROM users WHERE approved=0 AND banned=0") as c:
-                pending_rows = await c.fetchall()
-            pending_ids = [row[0] for row in pending_rows]
-
-            await db.execute("UPDATE users SET approved=1, last_active=? WHERE approved=0 AND banned=0", (time.time(),))
-            await db.execute("DELETE FROM pending_videos")
-            await db.commit()
-
-        if pending_ids:
-            asyncio.create_task(notify_approved_users(pending_ids))
-        return await message.reply(f"✅ <b>{len(pending_ids)}</b> pending users have been approved and added to the Lobby!")
+                return await message.reply(f"✅ VIP status has been removed from user <b>{row[0]}</b> (<code>{target_id}</code>).")
 
     if command == "/unbanall":
         await admin_action("", "unbanall")
@@ -408,31 +456,34 @@ async def admin_controls(message: Message):
 
         if command == "/ban":
             await admin_action(target_id, "ban")
-            await message.reply(f"🚫 User {target_id} Banned.")
+            await message.reply(f"🚫 User {target_id} has been banned.")
         else:
             await admin_action(target_id, "unban")
-            await message.reply(f"✅ User {target_id} Unbanned.")
+            await message.reply(f"✅ User {target_id} has been unbanned.")
 
     elif command == "/broadcast":
         if len(parts) < 2:
             return
-        asyncio.create_task(broadcast_to_lobby(
+        await enqueue_broadcast(
             ADMIN_ID, bot.send_message,
             origin_msg_ids=[message.message_id],
             text=f"📢 <b>ADMIN ANNOUNCEMENT</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(parts[1])}"
-        ))
-        await message.reply("✅ Broadcast started in background.")
+        )
+        await message.reply("✅ Broadcast queued safely.")
 
     elif command == "/pin":
         if len(parts) < 2:
             return
         async def send_and_pin(chat_id: int, text: str, **kwargs):
             msg = await bot.send_message(chat_id, f"📌 <b>PINNED LINK</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(text)}")
-            await bot.pin_chat_message(chat_id, msg.message_id)
+            try:
+                await bot.pin_chat_message(chat_id, msg.message_id)
+            except Exception:
+                pass
             return msg
 
-        asyncio.create_task(broadcast_to_lobby(ADMIN_ID, send_and_pin, text=parts[1]))
-        await message.reply("✅ Pinning message across lobby.")
+        await enqueue_broadcast(ADMIN_ID, send_and_pin, text=parts[1])
+        await message.reply("✅ Pinning message queued across the Lobby.")
 
 # ================== ALIAS COMMAND (/alias) ==================
 @dp.message(Command("alias"))
@@ -445,8 +496,6 @@ async def alias_command(message: Message):
 
     if u_data["banned"]:
         return await message.answer("❌ You are blocked from this lobby.")
-    if not u_data["approved"]:
-        return await message.answer("⏳ Complete 10 IPCam video verification first.")
 
     parts = message.text.split(" ", 1)
     if len(parts) < 2 or not parts[1].strip():
@@ -480,126 +529,24 @@ async def start_info(message: Message):
     if u_data["banned"]:
         return await message.answer("❌ You are blocked from this lobby.")
 
-    # --- NEW USER VERIFICATION CHECK ---
-    if not u_data["approved"]:
-        async with aiosqlite.connect(DB_FILE) as db:
-            async with db.execute("SELECT COUNT(*) FROM pending_videos WHERE user_id=?", (user_id_str,)) as c:
-                count = (await c.fetchone())[0]
-
-        remaining = max(0, REQUIRED_VIDEOS - count)
-        if remaining == 0:
-            welcome_text = (
-                f"👋 <b>Welcome, {u_data['alias']}!</b>\n\n"
-                f"⏳ Your <b>10 boys videos</b> have been sent for Admin review.\n"
-                f"You will automatically enter the Lobby once approved."
-            )
-        else:
-            welcome_text = (
-                f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}!</b>\n\n"
-                f"🔐 <b>VERIFICATION REQUIRED — ONLY IPCAM</b>\n"
-                f"To join the Lobby, please send <b>{remaining} 10 boys videos </b>.\n\n"
-                f"⚠️ <b>Note:</b>  videos are accepted. Once Admin approves, you will be added to the Lobby!"
-            )
-        try:
-            await message.answer_photo(WELCOME_IMAGE, caption=welcome_text)
-        except Exception:
-            await message.answer(welcome_text)
-        return
-
     vip_tag = " 👑" if u_data["vip"] else ""
     welcome_text = (
         f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}{vip_tag}!</b>\n\n"
         f"Drop Text, Photo, or Video to broadcast instantly.\n"
-        f"💬 Tip: Swipe/select any message to reply directly!"
+        f"💬 Tip: Swipe or select any message to reply directly!"
     )
     try:
         await message.answer_photo(WELCOME_IMAGE, caption=welcome_text, reply_markup=get_main_menu())
     except Exception:
         await message.answer(welcome_text, reply_markup=get_main_menu())
 
-# ================== INLINE BUTTONS (ADMIN REVIEW + LOBBY) ==================
+# ================== INLINE BUTTONS ==================
 @dp.callback_query()
 async def button_handler(call: CallbackQuery):
-    # --- MAIN BOT ADMIN APPROVE / REJECT ---
-    if call.data.startswith("approve_") or call.data.startswith("reject_"):
-        if str(call.from_user.id) != ADMIN_ID:
-            return await call.answer("❌ Only Admin can do this.", show_alert=True)
-
-        action, target_id = call.data.split("_", 1)
-
-        async with aiosqlite.connect(DB_FILE) as db:
-            async with db.execute("SELECT alias, vip FROM users WHERE user_id=?", (target_id,)) as c:
-                user_row = await c.fetchone()
-            async with db.execute("SELECT file_id, caption FROM pending_videos WHERE user_id=? ORDER BY id ASC", (target_id,)) as c:
-                video_rows = await c.fetchall()
-
-            if action == "approve":
-                await db.execute("UPDATE users SET approved=1, last_active=? WHERE user_id=?", (time.time(), target_id))
-                await db.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
-                await db.commit()
-
-                # User ki 10 approved videos lobby mein broadcast karein
-                if video_rows and user_row:
-                    alias, is_vip = user_row[0], bool(user_row[1])
-                    await update_user_activity(target_id, increment=len(video_rows))
-                    header_text = format_header(alias, is_vip)
-
-                    media_group = []
-                    for i, (f_id, cap) in enumerate(video_rows[:10]):
-                        caption = f"{header_text}\n{cap}" if (i == 0 and cap) else (header_text if i == 0 else "")
-                        media_group.append(InputMediaVideo(media=f_id, caption=caption))
-
-                    asyncio.create_task(broadcast_to_lobby(target_id, bot.send_media_group, media=media_group))
-
-                try:
-                    await bot.send_message(
-                        int(target_id),
-                        "🎉 <b>Approved! Welcome to the Media Lobby!</b>\n\n"
-                        "You are now inside the Lobby. You can send and receive media freely.",
-                        reply_markup=get_main_menu()
-                    )
-                except Exception:
-                    pass
-
-                try:
-                    await call.message.edit_text(
-                        f"{call.message.html_text}\n\n✅ <b>STATUS: APPROVED (Added to Lobby)</b>",
-                        reply_markup=None
-                    )
-                except Exception:
-                    pass
-                return await call.answer("✅ User Approved!", show_alert=True)
-
-            elif action == "reject":
-                await db.execute("UPDATE users SET approved=0 WHERE user_id=?", (target_id,))
-                await db.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
-                await db.commit()
-
-                try:
-                    await bot.send_message(
-                        int(target_id),
-                        "❌ <b>Verification Rejected!</b>\n\n"
-                        "Please send <b> boys video</b> (10 videos) to get approved into the Lobby."
-                    )
-                except Exception:
-                    pass
-
-                try:
-                    await call.message.edit_text(
-                        f"{call.message.html_text}\n\n❌ <b>STATUS: REJECTED</b>",
-                        reply_markup=None
-                    )
-                except Exception:
-                    pass
-                return await call.answer("❌ User Rejected!", show_alert=True)
-
-    # --- NORMAL USER BUTTONS ---
     user_id_str = str(call.from_user.id)
     u_data = await ensure_user(user_id_str, call.from_user.first_name or "Anonymous")
     if u_data["banned"]:
         return await call.answer("❌ You are blocked.", show_alert=True)
-    if not u_data["approved"]:
-        return await call.answer("⏳ Complete 10 IPCam video verification first.", show_alert=True)
 
     back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="back_start")]])
 
@@ -642,7 +589,7 @@ async def button_handler(call: CallbackQuery):
             await call.message.edit_text(text, reply_markup=profile_kb)
 
     elif call.data == "lobby_stats":
-        t, a, p, b, v = await get_stats()
+        t, a, b, v, blk = await get_stats()
         text = (
             f"🌐 <b>Live Lobby Stats</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"👥 <b>Active Users:</b> {a}\n"
@@ -688,79 +635,27 @@ async def handle_media(message: Message):
         saved = await update_alias(user_id_str, new_name)
         return await message.reply(f"✅ Your alias has been updated to: <b>{saved}</b>")
 
-    # --- UNAPPROVED NEW USER: 10 IPCAM VIDEO VERIFICATION ---
-    if not user["approved"]:
-        async with USER_LOCKS[user_id_str]:
-            async with aiosqlite.connect(DB_FILE) as db:
-                async with db.execute("SELECT COUNT(*) FROM pending_videos WHERE user_id=?", (user_id_str,)) as c:
-                    current_count = (await c.fetchone())[0]
+    # --- PER-USER COOLDOWN CHECK (ALLOWS MULTI-ITEM ALBUMS) ---
+    group_id = message.media_group_id
+    now = time.time()
 
-                if current_count >= REQUIRED_VIDEOS:
-                    return await message.reply("⏳ Your 10 videos are already under Admin review. Please wait for approval.")
+    # Clean old rejected album entries
+    for gid in [k for k, ts in REJECTED_ALBUMS.items() if now - ts > 15]:
+        REJECTED_ALBUMS.pop(gid, None)
 
-                # Sirf Video allow hai (Text ya Photo nahi)
-                if not message.video:
-                    rem = REQUIRED_VIDEOS - current_count
-                    return await message.reply(f"⚠️ Please send <b> videos</b> ({rem} videos remaining).")
-
-                file_id = message.video.file_id
-                raw_caption = html.escape(message.caption or "")
-
-                await db.execute(
-                    "INSERT INTO pending_videos (user_id, file_id, caption) VALUES (?, ?, ?)",
-                    (user_id_str, file_id, raw_caption)
-                )
-                await db.commit()
-                new_count = current_count + 1
-
-                if new_count < REQUIRED_VIDEOS:
-                    return await message.reply(
-                        f"✅ <b>{new_count}/{REQUIRED_VIDEOS}</b>  video received! "
-                        f"Send <b>{REQUIRED_VIDEOS - new_count}</b> more (video)."
-                    )
-
-                # 10 videos complete -> Direct Admin ko Main Bot mein bhejein
-                async with db.execute("SELECT file_id, caption FROM pending_videos WHERE user_id=? ORDER BY id ASC", (user_id_str,)) as c:
-                    all_videos = await c.fetchall()
-
-            media_group = [
-                InputMediaVideo(media=f_id, caption=cap if i == 0 else "")
-                for i, (f_id, cap) in enumerate(all_videos[:10])
-            ]
-
-            review_kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="✅ Approve", callback_data=f"approve_{user_id_str}"),
-                    InlineKeyboardButton(text="❌ Reject", callback_data=f"reject_{user_id_str}")
-                ]
-            ])
-
-            try:
-                await bot.send_media_group(chat_id=int(ADMIN_ID), media=media_group)
-                await bot.send_message(
-                    chat_id=int(ADMIN_ID),
-                    text=(
-                        f"🆕 <b>NEW USER VERIFICATION (only boys)</b>\n━━━━━━━━━━━━━━━━━━\n"
-                        f"👤 <b>Alias:</b> {user['alias']}\n"
-                        f"🆔 <b>User ID:</b> <code>{user_id_str}</code>\n"
-                        f"🎥 <b>Videos:</b> {len(all_videos)}/{REQUIRED_VIDEOS}\n━━━━━━━━━━━━━━━━━━\n"
-                        f"Approve or Reject this user:"
-                    ),
-                    reply_markup=review_kb
-                )
-                await message.reply(
-                    "✅ <b>10/10  videos received!</b>\n"
-                    "Your videos have been sent to Admin for review. Once approved, you will enter the Lobby."
-                )
-            except Exception as e:
-                logging.error(f"Admin Send Error: {e}")
-                await message.reply("⚠️ Error sending to Admin. Please try again later.")
+    if group_id and group_id in REJECTED_ALBUMS:
         return
 
-    # --- APPROVED USER NORMAL LOBBY FLOW ---
+    if not (group_id and group_id in ALBUMS):
+        wait_sec = check_user_cooldown(user_id_str, user["vip"])
+        if wait_sec > 0:
+            if group_id:
+                REJECTED_ALBUMS[group_id] = now
+            return await message.reply(f"⏳ Slow down! Please wait <b>{wait_sec:.1f}s</b> before sending again.")
+
+    # --- NORMAL LOBBY FLOW ---
     await update_user_activity(user_id_str)
     header_text = format_header(user["alias"], user["vip"])
-
     replied_msg_id = message.reply_to_message.message_id if message.reply_to_message else None
 
     # --- 1. TEXT ---
@@ -768,43 +663,42 @@ async def handle_media(message: Message):
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
         await message.reply("✅ <i>Broadcasted.</i>")
         full_text = f"{header_text}━━━━━━━━━━\n{html.escape(message.text)}"
-        asyncio.create_task(broadcast_to_lobby(
+        await enqueue_broadcast(
             user_id_str,
             bot.send_message,
             origin_msg_ids=[message.message_id],
             reply_map=reply_map,
             text=full_text
-        ))
+        )
         return
 
     # --- 2. PHOTO / VIDEO / ALBUM ---
     is_photo = message.photo is not None
     file_id = message.photo[-1].file_id if is_photo else message.video.file_id
     raw_caption = html.escape(message.caption or "")
-    group_id = message.media_group_id
 
     if not group_id:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
-        await message.reply("✅ <i>Broadcasted instantly.</i>")
+        await message.reply("✅ <i>Broadcasted.</i>")
         caption = f"{header_text}\n{raw_caption}" if raw_caption else header_text
         if is_photo:
-            asyncio.create_task(broadcast_to_lobby(
+            await enqueue_broadcast(
                 user_id_str,
                 bot.send_photo,
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
                 photo=file_id,
                 caption=caption
-            ))
+            )
         else:
-            asyncio.create_task(broadcast_to_lobby(
+            await enqueue_broadcast(
                 user_id_str,
                 bot.send_video,
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
                 video=file_id,
                 caption=caption
-            ))
+            )
     else:
         if group_id not in ALBUMS:
             ALBUMS[group_id] = []
@@ -821,8 +715,9 @@ async def handle_media(message: Message):
 # ================== MAIN STARTUP (RAILWAY POLLING) ==================
 async def main():
     await init_db()
+    asyncio.create_task(broadcast_worker())
     await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("🚀 Ultra-Fast Media Lobby Bot is LIVE on Railway!")
+    logging.info("🚀 Safe Rate-Limited Media Lobby Bot is LIVE on Railway!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
