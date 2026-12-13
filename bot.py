@@ -19,7 +19,7 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN="9160628552:AAF_KeWOTVEpKO_QahajiecckgV10_ZXATI"
+BOT_TOKEN = "9160628552:AAF_KeWOTVEpKO_QahajiecckgV10_ZXATI"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
@@ -54,6 +54,7 @@ async def init_db():
         await db.execute("PRAGMA synchronous=NORMAL;")
         await db.execute('''CREATE TABLE IF NOT EXISTS users (
                             user_id TEXT PRIMARY KEY,
+                            tg_name TEXT DEFAULT '',
                             alias TEXT,
                             media_count INTEGER DEFAULT 0,
                             banned INTEGER DEFAULT 0,
@@ -65,6 +66,7 @@ async def init_db():
         for col_sql in [
             "ALTER TABLE users ADD COLUMN vip INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN blocked_bot INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN tg_name TEXT DEFAULT ''",
         ]:
             try:
                 await db.execute(col_sql)
@@ -88,11 +90,13 @@ async def init_db():
         await db.commit()
     logging.info("Async SQLite Database (WAL Mode) Initialized.")
 
-async def ensure_user(user_id_str: str, first_name: str):
-    safe_name = html.escape(first_name or "Anonymous")
+async def ensure_user(user_id_str: str, full_name: str, username: str = None):
+    safe_name = html.escape(full_name or "Anonymous")
+    tg_name = f"{safe_name} (@{html.escape(username)})" if username else safe_name
+
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute(
-            "SELECT alias, media_count, banned, vip, COALESCE(blocked_bot, 0) FROM users WHERE user_id=?",
+            "SELECT alias, media_count, banned, vip, COALESCE(blocked_bot, 0), COALESCE(tg_name, '') FROM users WHERE user_id=?",
             (user_id_str,)
         ) as cursor:
             user = await cursor.fetchone()
@@ -101,22 +105,35 @@ async def ensure_user(user_id_str: str, first_name: str):
             alias = f"{random.choice(NAME_EMOJIS)} {safe_name}"
             current_time = time.time()
             await db.execute(
-                "INSERT INTO users (user_id, alias, media_count, banned, last_active, vip, blocked_bot) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id_str, alias, 0, 0, current_time, 0, 0)
+                "INSERT INTO users (user_id, tg_name, alias, media_count, banned, last_active, vip, blocked_bot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id_str, tg_name, alias, 0, 0, current_time, 0, 0)
             )
             await db.commit()
-            user = (alias, 0, 0, 0, 0)
-            logging.info(f"New User Registered: {alias}")
-        elif user[4] == 1:
-            # User restarted/messaged the bot again -> mark reachable
-            await db.execute("UPDATE users SET blocked_bot=0 WHERE user_id=?", (user_id_str,))
-            await db.commit()
+            user = (alias, 0, 0, 0, 0, tg_name)
+            logging.info(f"New User Registered: {tg_name} | ID: {user_id_str} | Alias: {alias}")
+        else:
+            updates = []
+            params = []
+            if user[4] == 1:
+                # User restarted/messaged the bot again -> mark reachable
+                updates.append("blocked_bot=0")
+            if user[5] != tg_name:
+                updates.append("tg_name=?")
+                params.append(tg_name)
+            if updates:
+                params.append(user_id_str)
+                await db.execute(
+                    f"UPDATE users SET {', '.join(updates)} WHERE user_id=?",
+                    tuple(params)
+                )
+                await db.commit()
 
     return {
         "alias": user[0],
         "media_count": user[1] or 0,
         "banned": bool(user[2]),
-        "vip": bool(user[3])
+        "vip": bool(user[3]),
+        "tg_name": tg_name
     }
 
 def format_header(alias: str, is_vip: bool) -> str:
@@ -389,7 +406,7 @@ async def broadcast_album(group_id: str, sender_id_str: str, header_text: str, r
     )
 
 # ================== ADMIN PANEL COMMANDS ==================
-@dp.message(Command("users", "ban", "unban", "unbanall", "vip", "unvip", "vips", "broadcast", "pin"))
+@dp.message(Command("users", "userlist", "ban", "unban", "unbanall", "vip", "unvip", "vips", "broadcast", "pin"))
 async def admin_controls(message: Message):
     if str(message.from_user.id) != ADMIN_ID:
         return
@@ -403,9 +420,52 @@ async def admin_controls(message: Message):
             f"📊 <b>BOT STATISTICS</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"👥 Total Users: {t}\n✅ Active (Reachable): {a}\n"
             f"👑 VIP Users: {v}\n🚫 Banned: {b}\n🔕 Blocked Bot: {blk}\n"
-            f"📦 Broadcast Queue: {BROADCAST_QUEUE.qsize()}\n━━━━━━━━━━━━━━━━━━"
+            f"📦 Broadcast Queue: {BROADCAST_QUEUE.qsize()}\n━━━━━━━━━━━━━━━━━━\n"
+            f"📋 Full list dekhne ke liye: /userlist"
         )
         return await message.reply(text)
+
+    if command == "/userlist":
+        async with aiosqlite.connect(DB_FILE) as db:
+            async with db.execute(
+                "SELECT user_id, COALESCE(tg_name, ''), alias, vip, banned, COALESCE(blocked_bot, 0) "
+                "FROM users ORDER BY rowid ASC"
+            ) as c:
+                rows = await c.fetchall()
+
+        if not rows:
+            return await message.reply("👥 Database mein abhi koi user nahi hai.")
+
+        header = f"📋 <b>ALL USERS LIST ({len(rows)})</b>\n━━━━━━━━━━━━━━━━━━\n"
+        current_msg = header
+
+        for idx, (u_id, tg_name, alias, is_vip, is_banned, is_blocked) in enumerate(rows, start=1):
+            display_name = tg_name if tg_name else "Unknown"
+            tags = ""
+            if is_vip:
+                tags += " 👑"
+            if is_banned:
+                tags += " 🚫"
+            if is_blocked:
+                tags += " 🔕"
+
+            entry = (
+                f"<b>{idx}.</b>{tags}\n"
+                f"👤 <b>Name:</b> {display_name}\n"
+                f"🎭 <b>Alias:</b> {alias}\n"
+                f"🆔 <b>Chat ID:</b> <code>{u_id}</code>\n"
+                f"──────────────\n"
+            )
+
+            if len(current_msg) + len(entry) > 3800:
+                await message.answer(current_msg)
+                current_msg = entry
+            else:
+                current_msg += entry
+
+        if current_msg:
+            await message.answer(current_msg)
+        return
 
     if command == "/vips":
         async with aiosqlite.connect(DB_FILE) as db:
@@ -492,7 +552,11 @@ async def alias_command(message: Message):
         return
 
     user_id_str = str(message.from_user.id)
-    u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
+    u_data = await ensure_user(
+        user_id_str,
+        message.from_user.full_name or "Anonymous",
+        message.from_user.username
+    )
 
     if u_data["banned"]:
         return await message.answer("❌ You are blocked from this lobby.")
@@ -524,7 +588,11 @@ async def start_info(message: Message):
 
     user_id_str = str(message.from_user.id)
     WAITING_ALIAS.discard(user_id_str)
-    u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
+    u_data = await ensure_user(
+        user_id_str,
+        message.from_user.full_name or "Anonymous",
+        message.from_user.username
+    )
 
     if u_data["banned"]:
         return await message.answer("❌ You are blocked from this lobby.")
@@ -544,7 +612,11 @@ async def start_info(message: Message):
 @dp.callback_query()
 async def button_handler(call: CallbackQuery):
     user_id_str = str(call.from_user.id)
-    u_data = await ensure_user(user_id_str, call.from_user.first_name or "Anonymous")
+    u_data = await ensure_user(
+        user_id_str,
+        call.from_user.full_name or "Anonymous",
+        call.from_user.username
+    )
     if u_data["banned"]:
         return await call.answer("❌ You are blocked.", show_alert=True)
 
@@ -619,8 +691,11 @@ async def handle_media(message: Message):
         return
 
     user_id_str = str(message.from_user.id)
-    first_name = message.from_user.first_name or "Anonymous"
-    user = await ensure_user(user_id_str, first_name)
+    user = await ensure_user(
+        user_id_str,
+        message.from_user.full_name or "Anonymous",
+        message.from_user.username
+    )
     if user["banned"]:
         return
 
@@ -661,7 +736,6 @@ async def handle_media(message: Message):
     # --- 1. TEXT ---
     if message.text:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
-        await message.reply("✅ <i>Broadcasted.</i>")
         full_text = f"{header_text}━━━━━━━━━━\n{html.escape(message.text)}"
         await enqueue_broadcast(
             user_id_str,
@@ -679,7 +753,6 @@ async def handle_media(message: Message):
 
     if not group_id:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
-        await message.reply("✅ <i>Broadcasted.</i>")
         caption = f"{header_text}\n{raw_caption}" if raw_caption else header_text
         if is_photo:
             await enqueue_broadcast(
@@ -702,7 +775,6 @@ async def handle_media(message: Message):
     else:
         if group_id not in ALBUMS:
             ALBUMS[group_id] = []
-            await message.reply("✅ <i>Album Broadcasted!</i>")
             asyncio.create_task(broadcast_album(group_id, user_id_str, header_text, replied_msg_id))
 
         ALBUMS[group_id].append({
