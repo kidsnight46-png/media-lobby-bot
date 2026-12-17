@@ -19,7 +19,7 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN = "9232710753: AAGnB0F1K0i1IrTKRWuVMkYebJaMMISUVnA"
+BOT_TOKEN = "9232710753:AAGnB0F1K0i1IrTKRWuVMkYebJaMMISUVnA"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
