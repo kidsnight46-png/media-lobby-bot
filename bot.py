@@ -31,28 +31,24 @@ except Exception:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN="8834636367:AAFaKOTguli9wv8l3ayAGqxaPEpO0siqrQE"
+BOT_TOKEN="9232710753:AAGnBOF1KOi1IrTKRWuVMkYebJaMMI3UvnA"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
-
-# ================== YAHAN APNI SHART / RULES LIKHEIN ==================
-# Neeche """ aur """ ke darmiyan apni shart ya welcome text likh dein:
-WELCOME_RULES = """
-only send hard core or violence and torture video if you don't like leave the bot or if you send another you get ban 
-"""
-# ======================================================================
+WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
 
 NAME_EMOJIS = ["🦊", "🐯", "🐶", "🐼", "🦁", "🐰", "🦄", "🐉", "🦉", "🐙", "🦅", "🐺"]
 
-# ================== MAX-TURBO ADAPTIVE RATE LIMIT SETTINGS ==================
+# ================== LIVE-FIRST RATE LIMIT SETTINGS ==================
 USER_COOLDOWN = 5.0          # Normal users: 1 message/album every 5 seconds
 VIP_COOLDOWN = 2.0           # VIP users: 1 message/album every 2 seconds
 REPORT_COOLDOWN = 30.0       # 1 report every 30 seconds per user
-TARGET_MSG_PER_SEC = 29.5    # Telegram max limit (~30/s), auto-scales down on FloodWait
-MIN_MSG_PER_SEC = 18.0       # Higher speed floor during FloodWait
-MAX_CONCURRENT_SENDS = 40    # Higher parallel HTTP requests to eliminate latency gaps
-NUM_BROADCAST_WORKERS = 5    # More parallel workers so media & chats never wait in queue
-ALBUM_COLLECT_DELAY = 0.25   # Faster instant album trigger (seconds)
+ACTIVE_WINDOW_MINUTES = 30   # Users active in last 30 min get Wave 1 (instant) delivery
+ACTIVE_WINDOW_SECONDS = ACTIVE_WINDOW_MINUTES * 60
+TARGET_MSG_PER_SEC = 28.0    # Near Telegram max (~30/s), auto-scales down on FloodWait
+MIN_MSG_PER_SEC = 14.0       # Lowest speed floor during heavy FloodWait
+MAX_CONCURRENT_SENDS = 30    # Global max parallel HTTP requests to Telegram
+NUM_LIVE_WORKERS = 2         # Dedicated workers ONLY for currently active users (Wave 1)
+ALBUM_COLLECT_DELAY = 0.7    # Smart debounce: resets on each new video/photo in album
 MAP_RETENTION_HOURS = 12     # Auto-clean old reply mappings from DB every 30 min
 MAX_RAM_MAPPINGS = 80000     # Bounded RAM reply cache (~10 MB max)
 
@@ -61,12 +57,14 @@ LINK_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-session = AiohttpSession(limit=150)
-session.timeout = 10.0
+session = AiohttpSession(limit=100)
+session.timeout = 12.0
 bot = Bot(token=BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 
-# ================== ADAPTIVE TOKEN-BUCKET RATE LIMITER ==================
+# ================== PRIORITY-AWARE ADAPTIVE RATE LIMITER ==================
+LIVE_IN_FLIGHT = 0  # Counter of active Wave 1 broadcasts; pauses Wave 2 automatically
+
 class RateLimiter:
     def __init__(self, max_rate: float, min_rate: float, burst: int):
         self.max_rate = float(max_rate)
@@ -80,22 +78,25 @@ class RateLimiter:
         self.last_recovery_at = time.monotonic()
         self.lock = asyncio.Lock()
 
-    async def acquire(self, cost: float = 1.0):
+    async def acquire(self, cost: float = 1.0, is_live: bool = True):
         needed = min(float(cost), self.burst)
         while True:
-            is_paused = False
+            # Wave 2 (offline users) yields immediately whenever Wave 1 (active users) is sending
+            if not is_live and (LIVE_IN_FLIGHT > 0 or not LIVE_QUEUE.empty()):
+                await asyncio.sleep(0.05)
+                continue
+
             async with self.lock:
                 now = time.monotonic()
                 if self.paused_until > now:
                     wait = self.paused_until - now
-                    is_paused = True
                 else:
                     if (
                         self.rate < self.max_rate
-                        and (now - self.last_flood_at) >= 60.0
-                        and (now - self.last_recovery_at) >= 30.0
+                        and (now - self.last_flood_at) >= 120.0
+                        and (now - self.last_recovery_at) >= 45.0
                     ):
-                        self.rate = min(self.max_rate, self.rate + 1.5)
+                        self.rate = min(self.max_rate, self.rate + 1.0)
                         self.last_recovery_at = now
                         logging.info(f"RateLimiter recovered speed to {self.rate:.1f} msg/s.")
 
@@ -106,7 +107,7 @@ class RateLimiter:
                         self.tokens -= needed
                         return
                     wait = (needed - self.tokens) / self.rate
-            await asyncio.sleep(min(wait, 1.0) if is_paused else min(wait, 0.1))
+            await asyncio.sleep(min(wait, 0.2))
 
     async def trigger_flood_wait(self, seconds: float):
         async with self.lock:
@@ -126,28 +127,29 @@ RATE_LIMITER = RateLimiter(
 )
 SEND_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_SENDS)
 
-# ================== IN-MEMORY STATE & CACHES ==================
+# ================== IN-MEMORY STATE & TWO-WAVE QUEUES ==================
 DB: aiosqlite.Connection = None
 DB_WRITE_LOCK = asyncio.Lock()
 
-# Fast RAM caches (eliminates per-message SQLite reads)
 USERS_CACHE = {}           # {user_id_str: {tg_name, alias, media_count, banned, vip, blocked_bot, muted, last_active}}
 ACTIVE_RECIPIENTS = set()  # {user_id_str} where banned=0, blocked_bot=0, muted=0
 DIRTY_ACTIVITY = {}        # {user_id_str: [delta_count, last_active]}
 
-# Fast RAM reply/report cache
 RECENT_BROADCASTS = OrderedDict()  # {b_id: (sender_id, {chat_id: first_msg_id}, [(chat_id, msg_id), ...])}
 RECENT_MSG_TO_BID = {}             # {(chat_id, msg_id): b_id}
 
-# Priority Queue: 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
-BROADCAST_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=500)
+# Wave 1 (LIVE_QUEUE): Admin + users active in last 30 min (0 = Media, 1 = Text)
+LIVE_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=300)
+# Wave 2 (BG_QUEUE): Offline users + Admin /broadcast & /pin
+BG_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=500)
 QUEUE_SEQ = itertools.count()
 DB_MAP_QUEUE: asyncio.Queue = asyncio.Queue()
 
 ALBUMS = {}
+ALBUM_TASKS = {}
 REJECTED_ALBUMS = {}
 USER_LAST_MSG = {}
-USER_LAST_TEXT = {}        # {user_id: (normalized_text, timestamp)}
+USER_LAST_TEXT = {}
 USER_LAST_REPORT = {}
 WAITING_ALIAS = set()
 
@@ -177,7 +179,7 @@ async def init_db():
     await DB.execute("PRAGMA journal_mode=WAL;")
     await DB.execute("PRAGMA synchronous=NORMAL;")
     await DB.execute("PRAGMA temp_store=MEMORY;")
-    await DB.execute("PRAGMA cache_size=-48000;")  # 48 MB SQLite page cache
+    await DB.execute("PRAGMA cache_size=-48000;")
     await DB.execute("PRAGMA wal_autocheckpoint=2000;")
     await DB.execute("PRAGMA busy_timeout=5000;")
 
@@ -225,7 +227,6 @@ async def init_db():
     await DB.execute("DELETE FROM message_map WHERE created_at < ?", (cutoff,))
     await DB.commit()
 
-    # Preload all users into RAM cache once at startup
     USERS_CACHE.clear()
     ACTIVE_RECIPIENTS.clear()
     async with DB.execute(
@@ -250,12 +251,26 @@ async def init_db():
         sync_recipient_status(uid)
 
     logging.info(
-        f"Turbo SQLite + RAM Cache Ready: {len(USERS_CACHE)} total users, "
+        f"Live-First SQLite + RAM Cache Ready: {len(USERS_CACHE)} total users, "
         f"{len(ACTIVE_RECIPIENTS)} active recipients."
     )
 
+def touch_user_activity(user_id_str: str, increment: int = 0):
+    """Marks user as currently active in RAM immediately; flushes to DB in background."""
+    now = time.time()
+    u = USERS_CACHE.get(user_id_str)
+    if u:
+        u["media_count"] += increment
+        u["last_active"] = now
+    prev = DIRTY_ACTIVITY.get(user_id_str)
+    if prev:
+        prev[0] += increment
+        prev[1] = now
+    else:
+        DIRTY_ACTIVITY[user_id_str] = [increment, now]
+
 def ensure_user(user_id_str: str, full_name: str, username: str = None):
-    """Zero-wait RAM lookup; any DB insert/update runs asynchronously in background."""
+    """Zero-wait RAM lookup; also marks user as currently active."""
     safe_name = html.escape(full_name or "Anonymous")
     tg_name = f"{safe_name} (@{html.escape(username)})" if username else safe_name
 
@@ -301,6 +316,8 @@ def ensure_user(user_id_str: str, full_name: str, username: str = None):
         params.append(user_id_str)
         bg_db_execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id=?", tuple(params))
 
+    # Any interaction marks this user as currently active for Wave 1 priority
+    touch_user_activity(user_id_str, increment=0)
     return cached
 
 def set_user_mute(user_id_str: str, muted: bool):
@@ -338,20 +355,6 @@ def update_alias(user_id_str: str, new_alias: str):
     bg_db_execute("UPDATE users SET alias=? WHERE user_id=?", (safe_alias, user_id_str))
     return safe_alias
 
-def record_user_activity(user_id_str: str, increment: int = 1):
-    """Instant RAM update; flushed to SQLite in background batches."""
-    now = time.time()
-    u = USERS_CACHE.get(user_id_str)
-    if u:
-        u["media_count"] += increment
-        u["last_active"] = now
-    prev = DIRTY_ACTIVITY.get(user_id_str)
-    if prev:
-        prev[0] += increment
-        prev[1] = now
-    else:
-        DIRTY_ACTIVITY[user_id_str] = [increment, now]
-
 async def mark_users_blocked(user_ids: list):
     if not user_ids:
         return
@@ -368,14 +371,16 @@ async def mark_users_blocked(user_ids: list):
         await DB.commit()
 
 def get_stats():
-    """Instant O(N) RAM stats (sub-millisecond even at 10,000+ users)."""
+    """Instant RAM stats including currently active (Wave 1) user count."""
+    now = time.time()
     total = len(USERS_CACHE)
     active = len(ACTIVE_RECIPIENTS)
     banned = 0
     vips = 0
     blocked = 0
     muted = 0
-    for u in USERS_CACHE.values():
+    live_now = 0
+    for uid, u in USERS_CACHE.items():
         if u["banned"]:
             banned += 1
         elif u["muted"]:
@@ -384,7 +389,9 @@ def get_stats():
             vips += 1
         if u["blocked_bot"]:
             blocked += 1
-    return total, active, banned, vips, blocked, muted
+        if uid in ACTIVE_RECIPIENTS and (now - u["last_active"]) <= ACTIVE_WINDOW_SECONDS:
+            live_now += 1
+    return total, active, banned, vips, blocked, muted, live_now
 
 def admin_action(user_id_str: str, action: str):
     now = time.time()
@@ -407,10 +414,15 @@ def admin_action(user_id_str: str, action: str):
                 sync_recipient_status(uid)
         bg_db_execute("UPDATE users SET banned=0, last_active=?", (now,))
 
-# ================== FAST REPLY & REPORT MAPPING (RAM + ASYNC SQLITE) ==================
+# ================== FAST REPLY & REPORT MAPPING (MERGES WAVE 1 + WAVE 2) ==================
 def cache_broadcast_mappings(b_id: str, sender_id: str, mapped_rows: list):
-    chat_first_msg = {}
-    all_keys = []
+    existing = RECENT_BROADCASTS.get(b_id)
+    if existing:
+        _, chat_first_msg, all_keys = existing
+    else:
+        chat_first_msg = {}
+        all_keys = []
+
     for _, c_id, m_id, _, _ in mapped_rows:
         if c_id not in chat_first_msg:
             chat_first_msg[c_id] = m_id
@@ -419,6 +431,8 @@ def cache_broadcast_mappings(b_id: str, sender_id: str, mapped_rows: list):
         all_keys.append(key)
 
     RECENT_BROADCASTS[b_id] = (sender_id, chat_first_msg, all_keys)
+    RECENT_BROADCASTS.move_to_end(b_id)
+
     while len(RECENT_MSG_TO_BID) > MAX_RAM_MAPPINGS and len(RECENT_BROADCASTS) > 1:
         old_bid, (_, _, old_keys) = RECENT_BROADCASTS.popitem(last=False)
         for k in old_keys:
@@ -429,12 +443,10 @@ async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
     if not replied_msg_id:
         return {}
 
-    # 1. Instant RAM lookup
     b_id = RECENT_MSG_TO_BID.get((chat_id_str, replied_msg_id))
     if b_id and b_id in RECENT_BROADCASTS:
-        return RECENT_BROADCASTS[b_id][1]
+        return dict(RECENT_BROADCASTS[b_id][1])
 
-    # 2. Fallback to SQLite (for messages sent before restart)
     async with DB.execute(
         "SELECT broadcast_id FROM message_map WHERE chat_id=? AND message_id=? ORDER BY id DESC LIMIT 1",
         (chat_id_str, replied_msg_id)
@@ -456,12 +468,10 @@ async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
     return reply_map
 
 async def get_message_sender(chat_id_str: str, replied_msg_id: int):
-    # 1. Instant RAM lookup
     b_id = RECENT_MSG_TO_BID.get((chat_id_str, replied_msg_id))
     if b_id and b_id in RECENT_BROADCASTS:
         return RECENT_BROADCASTS[b_id][0]
 
-    # 2. Fallback to SQLite
     async with DB.execute(
         "SELECT sender_id FROM message_map WHERE chat_id=? AND message_id=? ORDER BY id DESC LIMIT 1",
         (chat_id_str, replied_msg_id)
@@ -473,7 +483,6 @@ async def get_message_sender(chat_id_str: str, replied_msg_id: int):
 
 # ================== BACKGROUND MAINTENANCE & DB FLUSH WORKERS ==================
 async def db_map_writer_worker():
-    """Writes message_map batches to SQLite in background so broadcasts never stall on disk I/O."""
     while True:
         rows = await DB_MAP_QUEUE.get()
         try:
@@ -506,7 +515,6 @@ async def flush_dirty_activity():
         await DB.commit()
 
 async def maintenance_worker():
-    """Flushes dirty user activity every 15s and cleans old DB/RAM entries every 30 min."""
     last_db_cleanup = time.time()
     while True:
         await asyncio.sleep(15)
@@ -560,8 +568,8 @@ def check_user_cooldown(user_id_str: str, is_vip: bool) -> float:
     USER_LAST_MSG[user_id_str] = now
     return 0.0
 
-# ================== TURBO ACTIVE-FIRST CONCURRENT BROADCASTER ==================
-async def safe_send(chat_id: int, func, token_cost: float = 1.0, reply_to_id: int = None, **kwargs):
+# ================== TWO-WAVE LIVE-FIRST BROADCASTER ==================
+async def safe_send(chat_id: int, func, token_cost: float = 1.0, is_live: bool = True, reply_to_id: int = None, **kwargs):
     call_kwargs = dict(kwargs)
     if reply_to_id:
         call_kwargs["reply_parameters"] = ReplyParameters(
@@ -569,8 +577,8 @@ async def safe_send(chat_id: int, func, token_cost: float = 1.0, reply_to_id: in
             allow_sending_without_reply=True
         )
 
-    for _ in range(3):
-        await RATE_LIMITER.acquire(token_cost)
+    for attempt in range(3):
+        await RATE_LIMITER.acquire(token_cost, is_live=is_live)
         async with SEND_SEMAPHORE:
             try:
                 res = await func(chat_id=chat_id, **call_kwargs)
@@ -584,42 +592,33 @@ async def safe_send(chat_id: int, func, token_cost: float = 1.0, reply_to_id: in
                 err_msg = str(e).lower()
                 if "chat not found" in err_msg or "user is deactivated" in err_msg:
                     return str(chat_id), None, True
+                logging.warning(f"BadRequest ({chat_id}): {e}")
                 return str(chat_id), None, False
             except Exception as e:
                 logging.error(f"Send Error ({chat_id}): {e}")
-                await asyncio.sleep(0.2)
+                if attempt >= 1:
+                    break
+                await asyncio.sleep(0.25)
     return str(chat_id), None, False
 
-async def execute_broadcast(
+async def execute_wave(
+    b_id: str,
     sender_id_str: str,
+    recipients: list,
     func,
-    origin_msg_ids: list = None,
+    is_live: bool,
     reply_map: dict = None,
     token_cost: float = 1.0,
     admin_kwargs: dict = None,
-    **kwargs
+    kwargs: dict = None
 ):
-    # Priority Delivery: Admin + most recently active users receive messages FIRST
-    recipients = [uid for uid in ACTIVE_RECIPIENTS if uid != sender_id_str]
     if not recipients:
         return
 
-    recipients.sort(
-        key=lambda uid: (
-            uid == ADMIN_ID,
-            USERS_CACHE.get(uid, {}).get("last_active", 0.0)
-        ),
-        reverse=True
-    )
-
-    b_id = uuid.uuid4().hex
     now = time.time()
     mapped_rows = []
     blocked_ids = []
-
-    if origin_msg_ids:
-        for m_id in origin_msg_ids:
-            mapped_rows.append((b_id, sender_id_str, m_id, sender_id_str, now))
+    send_args = kwargs or {}
 
     recipient_iter = iter(recipients)
     results = []
@@ -630,13 +629,14 @@ async def execute_broadcast(
             if u_id_str is None:
                 return
             target_reply_id = reply_map.get(u_id_str) if reply_map else None
-            send_kwargs = admin_kwargs if (admin_kwargs and u_id_str == ADMIN_ID) else kwargs
+            per_user_kwargs = admin_kwargs if (admin_kwargs and u_id_str == ADMIN_ID) else send_args
             res = await safe_send(
                 int(u_id_str),
                 func,
                 token_cost=token_cost,
+                is_live=is_live,
                 reply_to_id=target_reply_id,
-                **send_kwargs
+                **per_user_kwargs
             )
             results.append(res)
 
@@ -662,47 +662,110 @@ async def execute_broadcast(
         cache_broadcast_mappings(b_id, sender_id_str, mapped_rows)
         await DB_MAP_QUEUE.put(mapped_rows)
 
-async def enqueue_broadcast(
+async def dispatch_broadcast(
     sender_id_str: str,
     func,
     origin_msg_ids: list = None,
     reply_map: dict = None,
     token_cost: float = 1.0,
     admin_kwargs: dict = None,
-    priority: int = 1,   # 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
+    priority: int = 1,          # 0 = Media/Video, 1 = Text, 2 = Admin Bulk
+    bg_only: bool = False,
     **kwargs
 ):
-    await BROADCAST_QUEUE.put((
-        priority,
-        next(QUEUE_SEQ),
-        sender_id_str,
-        func,
-        origin_msg_ids,
-        reply_map,
-        token_cost,
-        admin_kwargs,
-        kwargs
-    ))
+    """Splits recipients into Wave 1 (currently active -> INSTANT) and Wave 2 (rest -> background)."""
+    now = time.time()
+    b_id = uuid.uuid4().hex
 
-async def broadcast_worker(worker_id: int):
-    """Processes broadcasts in priority order while sharing the global adaptive RateLimiter."""
-    logging.info(f"Turbo Broadcast Worker #{worker_id} Started.")
-    while True:
-        _, _, sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
+    # Immediately register sender's original message IDs for reply/report mapping
+    if origin_msg_ids:
+        origin_rows = [(b_id, sender_id_str, m_id, sender_id_str, now) for m_id in origin_msg_ids]
+        cache_broadcast_mappings(b_id, sender_id_str, origin_rows)
+        await DB_MAP_QUEUE.put(origin_rows)
+
+    live_recipients = []
+    bg_recipients = []
+
+    for uid in ACTIVE_RECIPIENTS:
+        if uid == sender_id_str:
+            continue
+        last_act = USERS_CACHE.get(uid, {}).get("last_active", 0.0)
+        if not bg_only and (uid == ADMIN_ID or (now - last_act) <= ACTIVE_WINDOW_SECONDS):
+            live_recipients.append(uid)
+        else:
+            bg_recipients.append(uid)
+
+    # Sort both waves so the MOST recently active users get the message first
+    if live_recipients:
+        live_recipients.sort(
+            key=lambda uid: (uid == ADMIN_ID, USERS_CACHE.get(uid, {}).get("last_active", 0.0)),
+            reverse=True
+        )
+        await LIVE_QUEUE.put((
+            priority,
+            next(QUEUE_SEQ),
+            {
+                "b_id": b_id,
+                "sender_id_str": sender_id_str,
+                "recipients": live_recipients,
+                "func": func,
+                "reply_map": reply_map,
+                "token_cost": token_cost,
+                "admin_kwargs": admin_kwargs,
+                "kwargs": kwargs,
+            }
+        ))
+
+    if bg_recipients:
+        bg_recipients.sort(
+            key=lambda uid: USERS_CACHE.get(uid, {}).get("last_active", 0.0),
+            reverse=True
+        )
+        bg_job = (
+            priority,
+            next(QUEUE_SEQ),
+            {
+                "b_id": b_id,
+                "sender_id_str": sender_id_str,
+                "recipients": bg_recipients,
+                "func": func,
+                "reply_map": reply_map,
+                "token_cost": token_cost,
+                "admin_kwargs": admin_kwargs,
+                "kwargs": kwargs,
+            }
+        )
         try:
-            await execute_broadcast(
-                sender_id_str=sender_id_str,
-                func=func,
-                origin_msg_ids=origin_msg_ids,
-                reply_map=reply_map,
-                token_cost=token_cost,
-                admin_kwargs=admin_kwargs,
-                **kwargs
-            )
+            BG_QUEUE.put_nowait(bg_job)
+        except asyncio.QueueFull:
+            logging.warning("BG_QUEUE full: skipped offline wave to keep live chat instant.")
+
+async def live_broadcast_worker(worker_id: int):
+    """Dedicated Wave 1 worker: delivers to currently active users immediately."""
+    global LIVE_IN_FLIGHT
+    logging.info(f"⚡ Live Wave-1 Worker #{worker_id} Started.")
+    while True:
+        _, _, job = await LIVE_QUEUE.get()
+        LIVE_IN_FLIGHT += 1
+        try:
+            await execute_wave(is_live=True, **job)
         except Exception as e:
-            logging.error(f"Broadcast Worker #{worker_id} Error: {e}")
+            logging.error(f"Live Worker #{worker_id} Error: {e}")
         finally:
-            BROADCAST_QUEUE.task_done()
+            LIVE_IN_FLIGHT -= 1
+            LIVE_QUEUE.task_done()
+
+async def bg_broadcast_worker():
+    """Dedicated Wave 2 worker: delivers to offline users only when Wave 1 is idle."""
+    logging.info("📦 Background Wave-2 Worker Started.")
+    while True:
+        _, _, job = await BG_QUEUE.get()
+        try:
+            await execute_wave(is_live=False, **job)
+        except Exception as e:
+            logging.error(f"BG Worker Error: {e}")
+        finally:
+            BG_QUEUE.task_done()
 
 async def broadcast_album(
     group_id: str,
@@ -711,7 +774,12 @@ async def broadcast_album(
     admin_header: str,
     reply_to_msg_id: int = None
 ):
-    await asyncio.sleep(ALBUM_COLLECT_DELAY)
+    try:
+        await asyncio.sleep(ALBUM_COLLECT_DELAY)
+    except asyncio.CancelledError:
+        return
+
+    ALBUM_TASKS.pop(group_id, None)
     album_items = ALBUMS.pop(group_id, [])
     if not album_items:
         return
@@ -731,7 +799,7 @@ async def broadcast_album(
             admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption, supports_streaming=True))
 
     reply_map = await get_reply_map(sender_id_str, reply_to_msg_id) if reply_to_msg_id else {}
-    await enqueue_broadcast(
+    await dispatch_broadcast(
         sender_id_str,
         bot.send_media_group,
         origin_msg_ids=origin_ids,
@@ -752,14 +820,16 @@ async def admin_controls(message: Message):
     command = parts[0].lower()
 
     if command == "/users":
-        t, a, b, v, blk, m = get_stats()
+        t, a, b, v, blk, m, live_now = get_stats()
         text = (
             f"📊 <b>BOT STATISTICS</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"👥 Total Users: {t}\n✅ Active (Receiving): {a}\n"
+            f"👥 Total Users: {t}\n"
+            f"🟢 Live Active ({ACTIVE_WINDOW_MINUTES}m): {live_now}\n"
+            f"✅ Reachable: {a}\n"
             f"🔇 Muted: {m}\n👑 VIP Users: {v}\n"
             f"🚫 Banned: {b}\n🔕 Blocked Bot: {blk}\n"
-            f"⚡ Current Speed: {RATE_LIMITER.rate:.1f} msg/s\n"
-            f"📦 Broadcast Queue: {BROADCAST_QUEUE.qsize()}\n━━━━━━━━━━━━━━━━━━\n"
+            f"⚡ Speed: {RATE_LIMITER.rate:.1f} msg/s\n"
+            f"🚀 Live Queue: {LIVE_QUEUE.qsize()} | 📦 BG Queue: {BG_QUEUE.qsize()}\n━━━━━━━━━━━━━━━━━━\n"
             f"📋 Full list dekhne ke liye: /userlist"
         )
         return await message.reply(text)
@@ -874,13 +944,14 @@ async def admin_controls(message: Message):
     elif command == "/broadcast":
         if len(parts) < 2:
             return
-        await enqueue_broadcast(
+        await dispatch_broadcast(
             ADMIN_ID, bot.send_message,
             origin_msg_ids=[message.message_id],
             priority=2,
+            bg_only=True,
             text=f"📢 <b>ADMIN ANNOUNCEMENT</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(parts[1])}"
         )
-        await message.reply("✅ Broadcast queued at turbo speed.")
+        await message.reply("✅ Announcement queued (active users will get it first).")
 
     elif command == "/pin":
         if len(parts) < 2:
@@ -893,7 +964,7 @@ async def admin_controls(message: Message):
                 pass
             return msg
 
-        await enqueue_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, priority=2, text=parts[1])
+        await dispatch_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, priority=2, bg_only=True, text=parts[1])
         await message.reply("✅ Pinning message queued across the Lobby.")
 
 # ================== MUTE / UNMUTE COMMANDS ==================
@@ -1036,7 +1107,7 @@ async def alias_command(message: Message):
     saved = update_alias(user_id_str, new_name)
     await message.reply(f"✅ Your alias has been updated to: <b>{saved}</b>")
 
-# ================== START COMMAND (NO PHOTO - INSTANT TEXT) ==================
+# ================== START COMMAND ==================
 @dp.message(Command("start"))
 async def start_info(message: Message):
     if message.chat.type != "private":
@@ -1054,19 +1125,25 @@ async def start_info(message: Message):
         return await message.answer("❌ You are blocked from this lobby.")
 
     vip_tag = " 👑" if u_data["vip"] else ""
-    rules_text = WELCOME_RULES.strip()
     welcome_text = (
         f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}{vip_tag}!</b>\n\n"
-        f"{rules_text}"
+        f"Drop Text, Photo, or Video to chat with the lobby.\n"
+        f"💬 Swipe/reply to any message to reply directly.\n\n"
+        f"📜 <b>Rules:</b>\n"
+        f"• No spam, links, or @usernames.\n"
+        f"• Reply <code>/report</code> on any bad message to alert Admin.\n"
+        f"• Use <b>Pause Lobby</b> (/mute) anytime to take a break."
     )
-    await message.answer(welcome_text, reply_markup=get_main_menu(u_data["muted"]))
+    try:
+        await message.answer_photo(WELCOME_IMAGE, caption=welcome_text, reply_markup=get_main_menu(u_data["muted"]))
+    except Exception:
+        await message.answer(welcome_text, reply_markup=get_main_menu(u_data["muted"]))
 
 # ================== INLINE BUTTONS ==================
 @dp.callback_query()
 async def button_handler(call: CallbackQuery):
     user_id_str = str(call.from_user.id)
 
-    # --- ADMIN REPORT ACTIONS ---
     if call.data.startswith("admin_ban:"):
         if user_id_str != ADMIN_ID:
             return await call.answer("❌ Admin only.", show_alert=True)
@@ -1150,10 +1227,11 @@ async def button_handler(call: CallbackQuery):
             await call.message.edit_text(text, reply_markup=profile_kb)
 
     elif call.data == "lobby_stats":
-        t, a, b, v, blk, m = get_stats()
+        t, a, b, v, blk, m, live_now = get_stats()
         text = (
             f"🌐 <b>Live Lobby Stats</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"👥 <b>Active Users:</b> {a}\n"
+            f"🟢 <b>Active Now:</b> {live_now}\n"
+            f"👥 <b>Total Reachable:</b> {a}\n"
             f"👑 <b>VIP Members:</b> {v}\n━━━━━━━━━━━━━━━━━━"
         )
         if call.message.photo:
@@ -1163,11 +1241,7 @@ async def button_handler(call: CallbackQuery):
 
     elif call.data == "back_start":
         vip_tag = " 👑" if u_data["vip"] else ""
-        rules_text = WELCOME_RULES.strip()
-        text = (
-            f"👋 <b>Welcome back, {u_data['alias']}{vip_tag}!</b>\n\n"
-            f"{rules_text}"
-        )
+        text = f"👋 <b>Welcome back, {u_data['alias']}{vip_tag}!</b>\n\nChoose an option below."
         if call.message.photo:
             await call.message.edit_caption(caption=text, reply_markup=get_main_menu(u_data["muted"]))
         else:
@@ -1176,7 +1250,7 @@ async def button_handler(call: CallbackQuery):
     await call.answer()
 
 # ================== MAIN LOBBY HANDLER ==================
-@dp.message(F.content_type.in_({"text", "photo", "video"}))
+@dp.message(F.content_type.in_({"text", "photo", "video", "animation"}))
 async def handle_media(message: Message):
     if message.chat.type != "private":
         return
@@ -1216,8 +1290,8 @@ async def handle_media(message: Message):
         )
 
     # --- QUEUE OVERLOAD PROTECTION ---
-    if BROADCAST_QUEUE.full() and user_id_str != ADMIN_ID:
-        return await message.reply("⏳ Lobby abhi bohot busy hai, 10 second baad dobara bhejein.")
+    if LIVE_QUEUE.full() and user_id_str != ADMIN_ID:
+        return await message.reply("⏳ Lobby abhi bohot busy hai, 5 second baad dobara bhejein.")
 
     # --- LINK & SPAM FILTER (NON-ADMIN) ---
     group_id = message.media_group_id
@@ -1244,7 +1318,7 @@ async def handle_media(message: Message):
             return await message.reply(f"⏳ Slow down! Please wait <b>{wait_sec:.1f}s</b> before sending again.")
 
     # --- NORMAL LOBBY FLOW ---
-    record_user_activity(user_id_str)
+    touch_user_activity(user_id_str, increment=1)
     public_header = format_header(user["alias"], user["vip"])
     admin_header = format_header(user["alias"], user["vip"], user_id_str)
     replied_msg_id = message.reply_to_message.message_id if message.reply_to_message else None
@@ -1255,7 +1329,7 @@ async def handle_media(message: Message):
         escaped_text = html.escape(message.text)
         public_text = f"{public_header}━━━━━━━━━━\n{escaped_text}"
         admin_text = f"{admin_header}━━━━━━━━━━\n{escaped_text}"
-        await enqueue_broadcast(
+        await dispatch_broadcast(
             user_id_str,
             bot.send_message,
             origin_msg_ids=[message.message_id],
@@ -1267,17 +1341,36 @@ async def handle_media(message: Message):
         )
         return
 
-    # --- 2. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
+    # --- 2. ANIMATION (SILENT MP4 / GIF) ---
+    if message.animation:
+        reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
+        raw_caption = html.escape((message.caption or "")[:900])
+        pub_caption = f"{public_header}\n{raw_caption}" if raw_caption else public_header
+        adm_caption = f"{admin_header}\n{raw_caption}" if raw_caption else admin_header
+        await dispatch_broadcast(
+            user_id_str,
+            bot.send_animation,
+            origin_msg_ids=[message.message_id],
+            reply_map=reply_map,
+            token_cost=1.0,
+            admin_kwargs={"animation": message.animation.file_id, "caption": adm_caption},
+            priority=0,
+            animation=message.animation.file_id,
+            caption=pub_caption
+        )
+        return
+
+    # --- 3. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
     is_photo = message.photo is not None
     file_id = message.photo[-1].file_id if is_photo else message.video.file_id
-    raw_caption = html.escape(message.caption or "")
+    raw_caption = html.escape((message.caption or "")[:900])
 
     if not group_id:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
         pub_caption = f"{public_header}\n{raw_caption}" if raw_caption else public_header
         adm_caption = f"{admin_header}\n{raw_caption}" if raw_caption else admin_header
         if is_photo:
-            await enqueue_broadcast(
+            await dispatch_broadcast(
                 user_id_str,
                 bot.send_photo,
                 origin_msg_ids=[message.message_id],
@@ -1289,7 +1382,7 @@ async def handle_media(message: Message):
                 caption=pub_caption
             )
         else:
-            await enqueue_broadcast(
+            await dispatch_broadcast(
                 user_id_str,
                 bot.send_video,
                 origin_msg_ids=[message.message_id],
@@ -1304,7 +1397,6 @@ async def handle_media(message: Message):
     else:
         if group_id not in ALBUMS:
             ALBUMS[group_id] = []
-            asyncio.create_task(broadcast_album(group_id, user_id_str, public_header, admin_header, replied_msg_id))
 
         ALBUMS[group_id].append({
             "type": "photo" if is_photo else "video",
@@ -1313,16 +1405,25 @@ async def handle_media(message: Message):
             "message_id": message.message_id
         })
 
+        # Reset timer on every new item so all videos in the album are collected
+        old_task = ALBUM_TASKS.get(group_id)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        ALBUM_TASKS[group_id] = asyncio.create_task(
+            broadcast_album(group_id, user_id_str, public_header, admin_header, replied_msg_id)
+        )
+
 # ================== MAIN STARTUP (RAILWAY POLLING) ==================
 async def main():
     await init_db()
     bg_tasks = [
-        *(asyncio.create_task(broadcast_worker(i + 1)) for i in range(NUM_BROADCAST_WORKERS)),
+        *(asyncio.create_task(live_broadcast_worker(i + 1)) for i in range(NUM_LIVE_WORKERS)),
+        asyncio.create_task(bg_broadcast_worker()),
         asyncio.create_task(db_map_writer_worker()),
         asyncio.create_task(maintenance_worker()),
     ]
     await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("🚀 Max-Turbo Media Lobby Bot is LIVE on Railway!")
+    logging.info("🚀 Live-First 2-Wave Media Lobby Bot is LIVE on Railway!")
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
