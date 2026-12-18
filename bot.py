@@ -1,6 +1,7 @@
 import asyncio
 from collections import OrderedDict
 import html
+import itertools
 import logging
 import os
 import random
@@ -30,22 +31,28 @@ except Exception:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN="9232710753:AAGnBOF1KOi1IrTKRWuVI3UvnA"
+BOT_TOKEN = "9160628552:AAF_KeWOTVEpKO_QahajiecckgV10_ZXATI"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
-WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
+
+# ================== YAHAN APNI SHART / RULES LIKHEIN ==================
+# Neeche """ aur """ ke darmiyan apni shart ya welcome text likh dein:
+WELCOME_RULES = """
+only send hard core or violence and torture video if you don't like leave the bot or if you send another you get ban 
+"""
+# ======================================================================
 
 NAME_EMOJIS = ["🦊", "🐯", "🐶", "🐼", "🦁", "🐰", "🦄", "🐉", "🦉", "🐙", "🦅", "🐺"]
 
-# ================== TURBO ADAPTIVE RATE LIMIT SETTINGS ==================
+# ================== MAX-TURBO ADAPTIVE RATE LIMIT SETTINGS ==================
 USER_COOLDOWN = 5.0          # Normal users: 1 message/album every 5 seconds
 VIP_COOLDOWN = 2.0           # VIP users: 1 message/album every 2 seconds
 REPORT_COOLDOWN = 30.0       # 1 report every 30 seconds per user
-TARGET_MSG_PER_SEC = 28.0    # Near Telegram max (~30/s), auto-scales down on FloodWait
-MIN_MSG_PER_SEC = 14.0       # Lowest speed floor during heavy FloodWait
-MAX_CONCURRENT_SENDS = 30    # Global max parallel HTTP requests to Telegram
-NUM_BROADCAST_WORKERS = 3    # Parallel broadcasts so active users never wait behind long queues
-ALBUM_COLLECT_DELAY = 0.6    # Fast album collection window (seconds)
+TARGET_MSG_PER_SEC = 29.5    # Telegram max limit (~30/s), auto-scales down on FloodWait
+MIN_MSG_PER_SEC = 18.0       # Higher speed floor during FloodWait
+MAX_CONCURRENT_SENDS = 40    # Higher parallel HTTP requests to eliminate latency gaps
+NUM_BROADCAST_WORKERS = 5    # More parallel workers so media & chats never wait in queue
+ALBUM_COLLECT_DELAY = 0.25   # Faster instant album trigger (seconds)
 MAP_RETENTION_HOURS = 12     # Auto-clean old reply mappings from DB every 30 min
 MAX_RAM_MAPPINGS = 80000     # Bounded RAM reply cache (~10 MB max)
 
@@ -54,8 +61,8 @@ LINK_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-session = AiohttpSession(limit=100)
-session.timeout = 12.0
+session = AiohttpSession(limit=150)
+session.timeout = 10.0
 bot = Bot(token=BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 
@@ -76,18 +83,19 @@ class RateLimiter:
     async def acquire(self, cost: float = 1.0):
         needed = min(float(cost), self.burst)
         while True:
+            is_paused = False
             async with self.lock:
                 now = time.monotonic()
                 if self.paused_until > now:
                     wait = self.paused_until - now
+                    is_paused = True
                 else:
-                    # Slowly recover speed back to max_rate after 2 min without FloodWait
                     if (
                         self.rate < self.max_rate
-                        and (now - self.last_flood_at) >= 120.0
-                        and (now - self.last_recovery_at) >= 45.0
+                        and (now - self.last_flood_at) >= 60.0
+                        and (now - self.last_recovery_at) >= 30.0
                     ):
-                        self.rate = min(self.max_rate, self.rate + 1.0)
+                        self.rate = min(self.max_rate, self.rate + 1.5)
                         self.last_recovery_at = now
                         logging.info(f"RateLimiter recovered speed to {self.rate:.1f} msg/s.")
 
@@ -98,7 +106,7 @@ class RateLimiter:
                         self.tokens -= needed
                         return
                     wait = (needed - self.tokens) / self.rate
-            await asyncio.sleep(min(wait, 0.25))
+            await asyncio.sleep(min(wait, 1.0) if is_paused else min(wait, 0.1))
 
     async def trigger_flood_wait(self, seconds: float):
         async with self.lock:
@@ -131,7 +139,9 @@ DIRTY_ACTIVITY = {}        # {user_id_str: [delta_count, last_active]}
 RECENT_BROADCASTS = OrderedDict()  # {b_id: (sender_id, {chat_id: first_msg_id}, [(chat_id, msg_id), ...])}
 RECENT_MSG_TO_BID = {}             # {(chat_id, msg_id): b_id}
 
-BROADCAST_QUEUE: asyncio.Queue = asyncio.Queue(maxsize=400)
+# Priority Queue: 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
+BROADCAST_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=500)
+QUEUE_SEQ = itertools.count()
 DB_MAP_QUEUE: asyncio.Queue = asyncio.Queue()
 
 ALBUMS = {}
@@ -577,7 +587,7 @@ async def safe_send(chat_id: int, func, token_cost: float = 1.0, reply_to_id: in
                 return str(chat_id), None, False
             except Exception as e:
                 logging.error(f"Send Error ({chat_id}): {e}")
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.2)
     return str(chat_id), None, False
 
 async def execute_broadcast(
@@ -659,15 +669,26 @@ async def enqueue_broadcast(
     reply_map: dict = None,
     token_cost: float = 1.0,
     admin_kwargs: dict = None,
+    priority: int = 1,   # 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
     **kwargs
 ):
-    await BROADCAST_QUEUE.put((sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs))
+    await BROADCAST_QUEUE.put((
+        priority,
+        next(QUEUE_SEQ),
+        sender_id_str,
+        func,
+        origin_msg_ids,
+        reply_map,
+        token_cost,
+        admin_kwargs,
+        kwargs
+    ))
 
 async def broadcast_worker(worker_id: int):
-    """Processes broadcasts in parallel while sharing the global adaptive RateLimiter."""
+    """Processes broadcasts in priority order while sharing the global adaptive RateLimiter."""
     logging.info(f"Turbo Broadcast Worker #{worker_id} Started.")
     while True:
-        sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
+        _, _, sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
         try:
             await execute_broadcast(
                 sender_id_str=sender_id_str,
@@ -706,8 +727,8 @@ async def broadcast_album(
             public_media.append(InputMediaPhoto(media=item["file_id"], caption=pub_caption))
             admin_media.append(InputMediaPhoto(media=item["file_id"], caption=adm_caption))
         else:
-            public_media.append(InputMediaVideo(media=item["file_id"], caption=pub_caption))
-            admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption))
+            public_media.append(InputMediaVideo(media=item["file_id"], caption=pub_caption, supports_streaming=True))
+            admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption, supports_streaming=True))
 
     reply_map = await get_reply_map(sender_id_str, reply_to_msg_id) if reply_to_msg_id else {}
     await enqueue_broadcast(
@@ -717,6 +738,7 @@ async def broadcast_album(
         reply_map=reply_map,
         token_cost=float(len(public_media)),
         admin_kwargs={"media": admin_media},
+        priority=0,
         media=public_media
     )
 
@@ -855,6 +877,7 @@ async def admin_controls(message: Message):
         await enqueue_broadcast(
             ADMIN_ID, bot.send_message,
             origin_msg_ids=[message.message_id],
+            priority=2,
             text=f"📢 <b>ADMIN ANNOUNCEMENT</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(parts[1])}"
         )
         await message.reply("✅ Broadcast queued at turbo speed.")
@@ -870,7 +893,7 @@ async def admin_controls(message: Message):
                 pass
             return msg
 
-        await enqueue_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, text=parts[1])
+        await enqueue_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, priority=2, text=parts[1])
         await message.reply("✅ Pinning message queued across the Lobby.")
 
 # ================== MUTE / UNMUTE COMMANDS ==================
@@ -1013,7 +1036,7 @@ async def alias_command(message: Message):
     saved = update_alias(user_id_str, new_name)
     await message.reply(f"✅ Your alias has been updated to: <b>{saved}</b>")
 
-# ================== START COMMAND ==================
+# ================== START COMMAND (NO PHOTO - INSTANT TEXT) ==================
 @dp.message(Command("start"))
 async def start_info(message: Message):
     if message.chat.type != "private":
@@ -1031,19 +1054,12 @@ async def start_info(message: Message):
         return await message.answer("❌ You are blocked from this lobby.")
 
     vip_tag = " 👑" if u_data["vip"] else ""
+    rules_text = WELCOME_RULES.strip()
     welcome_text = (
         f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}{vip_tag}!</b>\n\n"
-        f"Drop Text, Photo, or Video to chat with the lobby.\n"
-        f"💬 Swipe/reply to any message to reply directly.\n\n"
-        f"📜 <b>Rules:</b>\n"
-        f"• No spam, links, or @usernames.\n"
-        f"• Reply <code>/report</code> on any bad message to alert Admin.\n"
-        f"• Use <b>Pause Lobby</b> (/mute) anytime to take a break."
+        f"{rules_text}"
     )
-    try:
-        await message.answer_photo(WELCOME_IMAGE, caption=welcome_text, reply_markup=get_main_menu(u_data["muted"]))
-    except Exception:
-        await message.answer(welcome_text, reply_markup=get_main_menu(u_data["muted"]))
+    await message.answer(welcome_text, reply_markup=get_main_menu(u_data["muted"]))
 
 # ================== INLINE BUTTONS ==================
 @dp.callback_query()
@@ -1147,7 +1163,11 @@ async def button_handler(call: CallbackQuery):
 
     elif call.data == "back_start":
         vip_tag = " 👑" if u_data["vip"] else ""
-        text = f"👋 <b>Welcome back, {u_data['alias']}{vip_tag}!</b>\n\nChoose an option below."
+        rules_text = WELCOME_RULES.strip()
+        text = (
+            f"👋 <b>Welcome back, {u_data['alias']}{vip_tag}!</b>\n\n"
+            f"{rules_text}"
+        )
         if call.message.photo:
             await call.message.edit_caption(caption=text, reply_markup=get_main_menu(u_data["muted"]))
         else:
@@ -1242,11 +1262,12 @@ async def handle_media(message: Message):
             reply_map=reply_map,
             token_cost=1.0,
             admin_kwargs={"text": admin_text},
+            priority=1,
             text=public_text
         )
         return
 
-    # --- 2. PHOTO / VIDEO / ALBUM ---
+    # --- 2. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
     is_photo = message.photo is not None
     file_id = message.photo[-1].file_id if is_photo else message.video.file_id
     raw_caption = html.escape(message.caption or "")
@@ -1263,6 +1284,7 @@ async def handle_media(message: Message):
                 reply_map=reply_map,
                 token_cost=1.0,
                 admin_kwargs={"photo": file_id, "caption": adm_caption},
+                priority=0,
                 photo=file_id,
                 caption=pub_caption
             )
@@ -1273,9 +1295,11 @@ async def handle_media(message: Message):
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
                 token_cost=1.0,
-                admin_kwargs={"video": file_id, "caption": adm_caption},
+                admin_kwargs={"video": file_id, "caption": adm_caption, "supports_streaming": True},
+                priority=0,
                 video=file_id,
-                caption=pub_caption
+                caption=pub_caption,
+                supports_streaming=True
             )
     else:
         if group_id not in ALBUMS:
@@ -1298,7 +1322,7 @@ async def main():
         asyncio.create_task(maintenance_worker()),
     ]
     await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("🚀 Turbo Active-First Media Lobby Bot is LIVE on Railway!")
+    logging.info("🚀 Max-Turbo Media Lobby Bot is LIVE on Railway!")
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
