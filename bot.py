@@ -13,12 +13,12 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import (
-    Message, InlineKeyboardMarkup, InlineKeyboardButton,
+    Message, InlineKeyboardMarkup, InlineKeyboardButton, ForceReply,
     CallbackQuery, InputMediaPhoto, InputMediaVideo, ReplyParameters
 )
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 
-# Linux / Railway par C-based ultra-fast event loop (pip install uvloop)
+# C-based ultra-fast event loop for Linux / Railway (pip install uvloop)
 try:
     import uvloop
     uvloop.install()
@@ -30,13 +30,13 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN = "9238424736:AAEZgEjIjqt3ZTMdOCSUyBbPnaegiccx8bY"
+BOT_TOKEN = "9110425862:AAHyx70VsAeClrD7nsbqyQgoSSkMPm45ilc"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
 REQUIRED_VIDEOS = 10
 
-# Absolute Max-Speed Tuning (Telegram hard ceiling ~30 msg/sec per bot)
+# Max-speed tuning (Telegram hard ceiling ~30 msg/sec per bot)
 BASE_RATE_PER_SEC = 29.0
 MAX_RATE_PER_SEC = 29.5
 MIN_RATE_PER_SEC = 18.0
@@ -60,8 +60,8 @@ ALBUMS = {}
 USER_LOCKS = defaultdict(asyncio.Lock)
 REVIEW_LOCKS = defaultdict(asyncio.Lock)
 WAITING_ALIAS = set()
-# {reviewer_id_str: {"target_id": str, "prompt_msg_id": int | None}}
-WAITING_REJECT_REASON: dict[str, dict] = {}
+# {reviewer_id_str: target_user_id_str}
+WAITING_REJECT_REASON: dict[str, str] = {}
 
 # Persistent SQLite + Full RAM Caches
 db_conn: aiosqlite.Connection = None
@@ -71,7 +71,7 @@ db_write_lock = asyncio.Lock()
 USER_CACHE: dict[str, dict] = {}
 ACTIVE_USERS: dict[str, float] = {}
 
-# In-Memory Reply Mapping Cache (zero DB read for recent replies)
+# In-memory reply mapping cache (zero DB read for recent replies)
 MSG_TO_BID: dict[tuple[str, int], str] = {}
 BID_TO_MSGS: dict[str, dict[str, int]] = {}
 BID_ORDER: deque[str] = deque()
@@ -229,7 +229,7 @@ class BroadcastEngine:
         job_seq = next(self._job_counter)
         for u_id_str, last_act in recipients:
             age = now - last_act
-            if age <= 600:          # Tier 0: Last 10 min (online right now)
+            if age <= 600:          # Tier 0: Last 10 minutes (currently online)
                 tier = 0
             elif age <= 7200:       # Tier 1: Last 2 hours
                 tier = 1
@@ -298,8 +298,8 @@ def get_all_reviewers() -> list[str]:
 
 def clear_pending_reject_prompts_for_target(target_id: str):
     stale_reviewers = [
-        rev_id for rev_id, state in WAITING_REJECT_REASON.items()
-        if state.get("target_id") == target_id
+        rev_id for rev_id, t_id in WAITING_REJECT_REASON.items()
+        if t_id == target_id
     ]
     for rev_id in stale_reviewers:
         WAITING_REJECT_REASON.pop(rev_id, None)
@@ -315,7 +315,7 @@ def build_review_card_text(alias: str, target_id: str, video_count: int) -> str:
 
 
 async def sync_review_cards(target_id: str, final_text: str):
-    """Admin aur sab mods ke review messages par buttons hata kar final status update karta hai."""
+    """Remove buttons and update final status across Admin and all moderator review cards."""
     async with db_conn.execute(
         "SELECT reviewer_id, message_id FROM review_messages WHERE target_id=?",
         (target_id,)
@@ -342,7 +342,7 @@ async def sync_review_cards(target_id: str, final_text: str):
 
 
 async def execute_rejection(caller_id: str, target_id: str, reason: str = None) -> tuple[bool, str]:
-    """User ko reject karta hai (optional reason ke sath) aur sab review cards sync karta hai."""
+    """Reject a user (with optional reason) and sync all reviewer cards."""
     async with REVIEW_LOCKS[target_id]:
         target = USER_CACHE.get(target_id)
         async with db_conn.execute(
@@ -353,7 +353,7 @@ async def execute_rejection(caller_id: str, target_id: str, reason: str = None) 
 
         if video_count == 0:
             clear_pending_reject_prompts_for_target(target_id)
-            return False, "⚠️ Ye request pehle hi process ho chuki hai."
+            return False, "⚠️ This request has already been processed."
 
         if target:
             target["approved"] = False
@@ -372,12 +372,12 @@ async def execute_rejection(caller_id: str, target_id: str, reason: str = None) 
             user_msg = (
                 "❌ <b>Verification Rejected!</b>\n\n"
                 f"📝 <b>Reason:</b> {safe_reason}\n\n"
-                "Please send <b>10 videos</b> again to get approved into the Lobby."
+                f"Please send <b>{REQUIRED_VIDEOS} videos</b> again to get approved into the Lobby."
             )
         else:
             user_msg = (
                 "❌ <b>Verification Rejected!</b>\n\n"
-                "Please send <b>10 videos</b> to get approved into the Lobby."
+                f"Please send <b>{REQUIRED_VIDEOS} videos</b> to get approved into the Lobby."
             )
 
         try:
@@ -396,7 +396,7 @@ async def execute_rejection(caller_id: str, target_id: str, reason: str = None) 
         final_card = f"{base_card}\n\n❌ <b>STATUS: REJECTED</b>\n👮 <b>By:</b> {actor_label}{reason_line}"
         asyncio.create_task(sync_review_cards(target_id, final_card))
 
-        return True, "❌ User Rejected!"
+        return True, "❌ User rejected!"
 
 
 # ================== IN-MEMORY REPLY CACHE HELPERS ==================
@@ -418,6 +418,7 @@ def cache_reply_entry(b_id: str, chat_id_str: str, message_id: int):
 
 
 async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
+    """Fetch matching message IDs across chats from RAM cache first, falling back to SQLite."""
     if not replied_msg_id:
         return {}
 
@@ -505,6 +506,7 @@ async def init_db():
                             reviewer INTEGER DEFAULT 0,
                             unreachable INTEGER DEFAULT 0
                         )''')
+        # Automatic schema migration for existing databases
         for alter_sql in [
             "ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 1",
             "ALTER TABLE users ADD COLUMN vip INTEGER DEFAULT 0",
@@ -516,8 +518,10 @@ async def init_db():
             except Exception:
                 pass
 
+        # Ensure Main Admin is always approved and reachable
         await db_conn.execute("UPDATE users SET approved=1, unreachable=0 WHERE user_id=?", (ADMIN_ID,))
 
+        # Pending verification videos for new users
         await db_conn.execute('''CREATE TABLE IF NOT EXISTS pending_videos (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             user_id TEXT,
@@ -525,6 +529,7 @@ async def init_db():
                             caption TEXT
                         )''')
 
+        # Track review cards sent to Admin and moderators for live status sync
         await db_conn.execute('''CREATE TABLE IF NOT EXISTS review_messages (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             target_id TEXT,
@@ -533,6 +538,7 @@ async def init_db():
                         )''')
         await db_conn.execute("CREATE INDEX IF NOT EXISTS idx_review_target ON review_messages(target_id)")
 
+        # Cross-chat reply mapping table
         await db_conn.execute('''CREATE TABLE IF NOT EXISTS message_map (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             broadcast_id TEXT,
@@ -543,6 +549,7 @@ async def init_db():
         await db_conn.execute("CREATE INDEX IF NOT EXISTS idx_map_chat_msg ON message_map(chat_id, message_id)")
         await db_conn.execute("CREATE INDEX IF NOT EXISTS idx_map_bid ON message_map(broadcast_id)")
 
+        # Prune reply mappings older than 7 days to keep SQLite fast
         cutoff = time.time() - (7 * 86400)
         await db_conn.execute("DELETE FROM message_map WHERE created_at < ?", (cutoff,))
         await db_conn.commit()
@@ -648,7 +655,7 @@ async def mark_users_unreachable(dead_ids: list[str]):
             [(u_id,) for u_id in unique_dead]
         )
         await db_conn.commit()
-    logging.info(f"Skipped & marked {len(unique_dead)} blocked/deleted users as unreachable.")
+    logging.info(f"Marked {len(unique_dead)} blocked/deleted users as unreachable.")
 
 
 def get_stats():
@@ -679,6 +686,7 @@ async def admin_action(user_id_str: str, action: str):
     now = time.time()
     async with db_write_lock:
         if action == "ban":
+            # Automatically revoke moderator permission when a user is banned
             await db_conn.execute("UPDATE users SET banned=1, reviewer=0 WHERE user_id=?", (user_id_str,))
             ACTIVE_USERS.pop(user_id_str, None)
             WAITING_REJECT_REASON.pop(user_id_str, None)
@@ -845,7 +853,7 @@ async def admin_controls(message: Message):
     if command == "/mods":
         mod_rows = [(uid, u["alias"]) for uid, u in USER_CACHE.items() if u["reviewer"] and not u["banned"]]
         if not mod_rows:
-            return await message.reply("🛡️ Abhi koi Moderator/Approver set nahi hai.\nAdd karne ke liye: <code>/addmod USER_ID</code>")
+            return await message.reply("🛡️ No moderators/approvers set yet.\nUse <code>/addmod USER_ID</code> to add one.")
         lines = [f"• <b>{alias}</b> — <code>{u_id}</code>" for u_id, alias in mod_rows]
         return await message.reply(f"🛡️ <b>MODERATORS / APPROVERS ({len(mod_rows)})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines))
 
@@ -855,15 +863,15 @@ async def admin_controls(message: Message):
         target_id = parts[1].strip()
 
         if target_id == ADMIN_ID:
-            return await message.reply("ℹ️ Main Admin ke paas pehle se full permissions hain.")
+            return await message.reply("ℹ️ The Main Admin already has full permissions.")
 
         target = USER_CACHE.get(target_id)
         if not target:
-            return await message.reply(f"⚠️ User <code>{target_id}</code> database mein nahi mila (pehle unse bot par /start karwayein).")
+            return await message.reply(f"⚠️ User <code>{target_id}</code> not found in the database (ask them to send /start to the bot first).")
 
         if command == "/addmod":
             if target["banned"]:
-                return await message.reply(f"⚠️ User <code>{target_id}</code> banned hai. Pehle <code>/unban {target_id}</code> karein.")
+                return await message.reply(f"⚠️ User <code>{target_id}</code> is banned. Run <code>/unban {target_id}</code> first.")
             now = time.time()
             target["reviewer"] = True
             target["approved"] = True
@@ -883,13 +891,13 @@ async def admin_controls(message: Message):
                 await bot.send_message(
                     int(target_id),
                     "🛡️ <b>Permission Granted!</b>\n\n"
-                    "Admin ne aapko <b>Approve / Reject</b> karne ki permission de di hai.\n"
-                    "Ab naye users ki verification requests aapko bhi aayengi.",
+                    "The Admin has granted you <b>Approve / Reject</b> permissions.\n"
+                    "You will now receive new user verification requests.",
                     reply_markup=get_main_menu()
                 )
             except Exception:
                 pass
-            return await message.reply(f"🛡️ User <b>{target['alias']}</b> (<code>{target_id}</code>) ko Approve/Reject permission de di gayi hai!")
+            return await message.reply(f"🛡️ User <b>{target['alias']}</b> (<code>{target_id}</code>) has been granted Approve/Reject permissions!")
 
         else:
             target["reviewer"] = False
@@ -900,27 +908,27 @@ async def admin_controls(message: Message):
             try:
                 await bot.send_message(
                     int(target_id),
-                    "ℹ️ Admin ne aapse <b>Approve / Reject</b> permission wapas le li hai."
+                    "ℹ️ The Admin has revoked your <b>Approve / Reject</b> permissions."
                 )
             except Exception:
                 pass
-            return await message.reply(f"✅ User <b>{target['alias']}</b> (<code>{target_id}</code>) se Approve/Reject permission hata di gayi hai.")
+            return await message.reply(f"✅ Approve/Reject permissions removed from <b>{target['alias']}</b> (<code>{target_id}</code>).")
 
     if command == "/vips":
         vip_rows = [(uid, u["alias"]) for uid, u in USER_CACHE.items() if u["vip"]]
         if not vip_rows:
-            return await message.reply("👑 Abhi koi VIP user nahi hai.")
+            return await message.reply("👑 No VIP users yet.")
         lines = [f"• <b>{alias}</b> — <code>{u_id}</code>" for u_id, alias in vip_rows]
         return await message.reply(f"👑 <b>VIP USERS ({len(vip_rows)})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines))
 
     if command in ["/vip", "/unvip"]:
         if len(parts) < 2:
-            return await message.reply(f"⚠️ Usage: {command} USER_ID")
+            return await message.reply(f"⚠️ Usage: <code>{command} USER_ID</code>")
         target_id = parts[1].strip()
 
         target = USER_CACHE.get(target_id)
         if not target:
-            return await message.reply(f"⚠️ User <code>{target_id}</code> database mein nahi mila (unhone abhi bot start nahi kiya).")
+            return await message.reply(f"⚠️ User <code>{target_id}</code> not found in the database (they haven't started the bot yet).")
 
         if command == "/vip":
             now = time.time()
@@ -944,18 +952,18 @@ async def admin_controls(message: Message):
                 await bot.send_message(
                     int(target_id),
                     "👑 <b>Congratulations! You are now a VIP Member!</b>\n\n"
-                    "Aapke har message par ab 👑 <b>[VIP]</b> badge show hoga.",
+                    "All your messages will now display the 👑 <b>[VIP]</b> badge.",
                     reply_markup=get_main_menu()
                 )
             except Exception:
                 pass
-            return await message.reply(f"👑 User <b>{target['alias']}</b> (<code>{target_id}</code>) ab VIP ban gaya hai!")
+            return await message.reply(f"👑 User <b>{target['alias']}</b> (<code>{target_id}</code>) is now a VIP!")
         else:
             target["vip"] = False
             async with db_write_lock:
                 await db_conn.execute("UPDATE users SET vip=0 WHERE user_id=?", (target_id,))
                 await db_conn.commit()
-            return await message.reply(f"✅ User <b>{target['alias']}</b> (<code>{target_id}</code>) se VIP status hata diya gaya hai.")
+            return await message.reply(f"✅ VIP status removed from <b>{target['alias']}</b> (<code>{target_id}</code>).")
 
     if command == "/approveall":
         now = time.time()
@@ -986,15 +994,15 @@ async def admin_controls(message: Message):
 
     if command in ["/ban", "/unban"]:
         if len(parts) < 2:
-            return await message.reply(f"⚠️ Usage: {command} USER_ID")
+            return await message.reply(f"⚠️ Usage: <code>{command} USER_ID</code>")
         target_id = parts[1].strip()
 
         if command == "/ban":
             await admin_action(target_id, "ban")
-            await message.reply(f"🚫 User {target_id} Banned.")
+            await message.reply(f"🚫 User <code>{target_id}</code> has been banned.")
         else:
             await admin_action(target_id, "unban")
-            await message.reply(f"✅ User {target_id} Unbanned.")
+            await message.reply(f"✅ User <code>{target_id}</code> has been unbanned.")
 
     elif command == "/broadcast":
         if len(parts) < 2:
@@ -1015,7 +1023,42 @@ async def admin_controls(message: Message):
             return msg
 
         broadcast_to_lobby(ADMIN_ID, send_and_pin, rate_cost=2, text=parts[1])
-        await message.reply("✅ Pinning message across lobby.")
+        await message.reply("✅ Pinning message across the lobby.")
+
+
+# ================== SKIP / CANCEL COMMANDS FOR INPUT PROMPTS ==================
+@dp.message(Command("skip", "cancel"))
+async def handle_prompt_commands(message: Message):
+    if message.chat.type != "private":
+        return
+
+    user_id_str = str(message.from_user.id)
+    cmd = message.text.split(" ", 1)[0].lower()
+
+    if cmd == "/cancel":
+        cleared = False
+        if user_id_str in WAITING_REJECT_REASON:
+            WAITING_REJECT_REASON.pop(user_id_str, None)
+            cleared = True
+        if user_id_str in WAITING_ALIAS:
+            WAITING_ALIAS.discard(user_id_str)
+            cleared = True
+        if cleared:
+            return await message.reply("↩️ Action cancelled.")
+        return await message.reply("ℹ️ There is no active action to cancel.")
+
+    if cmd == "/skip":
+        if user_id_str not in WAITING_REJECT_REASON:
+            return
+        if not can_review(user_id_str):
+            WAITING_REJECT_REASON.pop(user_id_str, None)
+            return await message.reply("❌ You no longer have Approve/Reject permissions.")
+
+        target_id = WAITING_REJECT_REASON.pop(user_id_str)
+        ok, status_msg = await execute_rejection(user_id_str, target_id, reason=None)
+        if ok:
+            return await message.reply(f"❌ User <code>{target_id}</code> rejected (without a reason).")
+        return await message.reply(status_msg)
 
 
 # ================== ALIAS COMMAND (/alias) ==================
@@ -1031,17 +1074,14 @@ async def alias_command(message: Message):
     if u_data["banned"]:
         return await message.answer("❌ You are blocked from this lobby.")
     if not u_data["approved"]:
-        return await message.answer("⏳ Complete 10 video verification first.")
+        return await message.answer(f"⏳ Complete {REQUIRED_VIDEOS}-video verification first.")
 
     parts = message.text.split(" ", 1)
     if len(parts) < 2 or not parts[1].strip():
         WAITING_ALIAS.add(user_id_str)
-        cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_alias")]
-        ])
         return await message.reply(
-            "✏️ <b>Choose Your Alias</b>\n\nSend the new alias name you want to use (max 25 characters):",
-            reply_markup=cancel_kb
+            "✏️ <b>Choose Your Alias</b>\n\nSend the new alias name you want to use (max 25 characters), or tap /cancel to abort:",
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Type your new alias...")
         )
 
     new_name = parts[1].strip()
@@ -1075,7 +1115,7 @@ async def start_info(message: Message):
         if remaining == 0:
             welcome_text = (
                 f"👋 <b>Welcome, {u_data['alias']}!</b>\n\n"
-                f"⏳ Your <b>10 videos</b> have been sent for Admin review.\n"
+                f"⏳ Your <b>{REQUIRED_VIDEOS} videos</b> have been sent for Admin review.\n"
                 f"You will automatically enter the Lobby once approved."
             )
         else:
@@ -1083,7 +1123,7 @@ async def start_info(message: Message):
                 f"👋 <b>Welcome to the Media Lobby, {u_data['alias']}!</b>\n\n"
                 f"🔐 <b>VERIFICATION REQUIRED</b>\n"
                 f"To join the Lobby, please send <b>{remaining} videos</b>.\n\n"
-                f"⚠️ <b>Note:</b> Only videos are accepted. Once Admin approves, you will be added to the Lobby!"
+                f"⚠️ <b>Note:</b> Only videos are accepted. Once approved, you will be added to the Lobby!"
             )
         try:
             await message.answer_photo(WELCOME_IMAGE, caption=welcome_text)
@@ -1108,35 +1148,7 @@ async def start_info(message: Message):
 async def button_handler(call: CallbackQuery):
     caller_id = str(call.from_user.id)
 
-    # --- REJECT WITHOUT REASON ---
-    if call.data.startswith("rejectnow_"):
-        if not can_review(caller_id):
-            WAITING_REJECT_REASON.pop(caller_id, None)
-            return await call.answer("❌ Only Admin or Authorized Moderators can do this.", show_alert=True)
-
-        target_id = call.data.split("_", 1)[1]
-        WAITING_REJECT_REASON.pop(caller_id, None)
-        ok, status_msg = await execute_rejection(caller_id, target_id, reason=None)
-
-        try:
-            await call.message.edit_text(
-                f"❌ User <code>{target_id}</code> rejected (without reason)." if ok else status_msg,
-                reply_markup=None
-            )
-        except Exception:
-            pass
-        return await call.answer(status_msg, show_alert=True)
-
-    # --- CANCEL REJECTION ---
-    if call.data == "cancel_reject":
-        WAITING_REJECT_REASON.pop(caller_id, None)
-        try:
-            await call.message.edit_text("↩️ Rejection cancelled.", reply_markup=None)
-        except Exception:
-            pass
-        return await call.answer("Cancelled")
-
-    # --- APPROVE / REJECT (STEP 1 FOR REJECT: ASK REASON) ---
+    # --- APPROVE / REJECT (REJECT OPENS FORCE-REPLY INPUT BOX) ---
     if call.data.startswith("approve_") or call.data.startswith("reject_"):
         if not can_review(caller_id):
             return await call.answer("❌ Only Admin or Authorized Moderators can do this.", show_alert=True)
@@ -1155,27 +1167,25 @@ async def button_handler(call: CallbackQuery):
                     await call.message.edit_reply_markup(reply_markup=None)
                 except Exception:
                     pass
-                return await call.answer("⚠️ Ye request pehle hi process ho chuki hai.", show_alert=True)
+                return await call.answer("⚠️ This request has already been processed.", show_alert=True)
 
             WAITING_ALIAS.discard(caller_id)
+            WAITING_REJECT_REASON[caller_id] = target_id
             target = USER_CACHE.get(target_id)
             target_alias = target["alias"] if target else target_id
 
-            reject_kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="⚡ Reject Without Reason", callback_data=f"rejectnow_{target_id}")],
-                [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_reject")]
-            ])
-            prompt_msg = await call.message.answer(
-                f"📝 <b>Reject Reason likhein</b>\n\n"
+            await call.message.answer(
+                f"📝 <b>Enter Rejection Reason</b>\n\n"
                 f"👤 <b>User:</b> {target_alias} (<code>{target_id}</code>)\n\n"
-                f"Ab message mein reason type karke bhejein (ye seedha user ko chala jayega, lobby mein broadcast nahi hoga):",
-                reply_markup=reject_kb
+                f"Type your reason in the box below and send it (it goes directly to the user, not the lobby).\n"
+                f"• Tap /skip to reject without a reason\n"
+                f"• Tap /cancel to abort",
+                reply_markup=ForceReply(
+                    selective=True,
+                    input_field_placeholder="Type rejection reason here..."
+                )
             )
-            WAITING_REJECT_REASON[caller_id] = {
-                "target_id": target_id,
-                "prompt_msg_id": prompt_msg.message_id
-            }
-            return await call.answer("📝 Reason likh kar bhejein")
+            return await call.answer("📝 Type your rejection reason below")
 
         # --- APPROVE ---
         async with REVIEW_LOCKS[target_id]:
@@ -1191,7 +1201,7 @@ async def button_handler(call: CallbackQuery):
                     await call.message.edit_reply_markup(reply_markup=None)
                 except Exception:
                     pass
-                return await call.answer("⚠️ Ye request pehle hi process ho chuki hai.", show_alert=True)
+                return await call.answer("⚠️ This request has already been processed.", show_alert=True)
 
             caller_user = USER_CACHE.get(caller_id)
             actor_label = "Admin" if caller_id == ADMIN_ID else (
@@ -1254,31 +1264,20 @@ async def button_handler(call: CallbackQuery):
     if u_data["banned"]:
         return await call.answer("❌ You are blocked.", show_alert=True)
     if not u_data["approved"]:
-        return await call.answer("⏳ Complete 10 video verification first.", show_alert=True)
+        return await call.answer(f"⏳ Complete {REQUIRED_VIDEOS}-video verification first.", show_alert=True)
 
     back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="back_start")]])
 
     if call.data == "choose_alias":
         WAITING_REJECT_REASON.pop(user_id_str, None)
         WAITING_ALIAS.add(user_id_str)
-        cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_alias")]
-        ])
         await call.message.answer(
             f"✏️ <b>Choose Your Alias</b>\n\n"
             f"Current Alias: <b>{u_data['alias']}</b>\n"
-            f"Send your new alias name now (max 25 characters, emojis allowed):",
-            reply_markup=cancel_kb
+            f"Send your new alias name now (max 25 characters, emojis allowed), or tap /cancel to abort:",
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Type your new alias...")
         )
         return await call.answer()
-
-    elif call.data == "cancel_alias":
-        WAITING_ALIAS.discard(user_id_str)
-        try:
-            await call.message.edit_text("❌ Alias change cancelled.")
-        except Exception:
-            pass
-        return await call.answer("Cancelled")
 
     elif call.data == "my_profile":
         profile_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -1346,29 +1345,16 @@ async def handle_media(message: Message):
     if user_id_str in WAITING_REJECT_REASON:
         if not can_review(user_id_str):
             WAITING_REJECT_REASON.pop(user_id_str, None)
-            return await message.reply("❌ Aapke paas ab Approve/Reject ki permission nahi hai.")
+            return await message.reply("❌ You no longer have Approve/Reject permissions.")
 
         if not message.text or not message.text.strip():
-            return await message.reply("⚠️ Please send a text reason (ya upar diye gaye Cancel / Reject Without Reason buttons use karein).")
+            return await message.reply("⚠️ Please send a text reason, or tap /skip (no reason) or /cancel.")
 
         reason_text = message.text.strip()
         if len(reason_text) > 500:
-            return await message.reply("⚠️ Reason bohot lamba hai (max 500 characters). Thoda short likh kar bhejein:")
+            return await message.reply("⚠️ Reason is too long (max 500 characters). Please send a shorter reason:")
 
-        state = WAITING_REJECT_REASON.pop(user_id_str)
-        target_id = state["target_id"]
-        prompt_msg_id = state.get("prompt_msg_id")
-
-        if prompt_msg_id:
-            try:
-                await bot.edit_message_reply_markup(
-                    chat_id=int(user_id_str),
-                    message_id=prompt_msg_id,
-                    reply_markup=None
-                )
-            except Exception:
-                pass
-
+        target_id = WAITING_REJECT_REASON.pop(user_id_str)
         ok, status_msg = await execute_rejection(user_id_str, target_id, reason=reason_text)
         if ok:
             return await message.reply(
@@ -1380,7 +1366,7 @@ async def handle_media(message: Message):
     # --- HANDLE NEW ALIAS INPUT ---
     if user_id_str in WAITING_ALIAS:
         if not message.text:
-            return await message.reply("⚠️ Please send a text name for your alias (or press Cancel).")
+            return await message.reply("⚠️ Please send a text name for your alias (or tap /cancel).")
         new_name = message.text.strip()
         if len(new_name) < 1 or len(new_name) > 25:
             return await message.reply("⚠️ Alias must be between 1 and 25 characters. Try again:")
@@ -1388,14 +1374,14 @@ async def handle_media(message: Message):
         saved = await update_alias(user_id_str, new_name)
         return await message.reply(f"✅ Your alias has been updated to: <b>{saved}</b>")
 
-    # --- UNAPPROVED NEW USER: 10 VIDEO VERIFICATION ---
+    # --- UNAPPROVED NEW USER: 10-VIDEO VERIFICATION ---
     if not user["approved"]:
         async with USER_LOCKS[user_id_str]:
             async with db_conn.execute("SELECT COUNT(*) FROM pending_videos WHERE user_id=?", (user_id_str,)) as c:
                 current_count = (await c.fetchone())[0]
 
             if current_count >= REQUIRED_VIDEOS:
-                return await message.reply("⏳ Your 10 videos are already under Admin review. Please wait for approval.")
+                return await message.reply(f"⏳ Your {REQUIRED_VIDEOS} videos are already under review. Please wait for approval.")
 
             if not message.video:
                 rem = REQUIRED_VIDEOS - current_count
@@ -1465,7 +1451,7 @@ async def handle_media(message: Message):
                     await db_conn.commit()
 
                 await message.reply(
-                    "✅ <b>10/10 videos received!</b>\n"
+                    f"✅ <b>{REQUIRED_VIDEOS}/{REQUIRED_VIDEOS} videos received!</b>\n"
                     "Your videos have been sent for review. Once approved, you will enter the Lobby."
                 )
             else:
