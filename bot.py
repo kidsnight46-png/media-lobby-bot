@@ -36,6 +36,9 @@ ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
 REQUIRED_VIDEOS = 10
 
+# Optional default rejection reason (can be changed anytime with /setreason)
+INITIAL_REJECT_REASON = ""
+
 # Max-speed tuning (Telegram hard ceiling ~30 msg/sec per bot)
 BASE_RATE_PER_SEC = 29.0
 MAX_RATE_PER_SEC = 29.5
@@ -60,8 +63,9 @@ ALBUMS = {}
 USER_LOCKS = defaultdict(asyncio.Lock)
 REVIEW_LOCKS = defaultdict(asyncio.Lock)
 WAITING_ALIAS = set()
-# {reviewer_id_str: target_user_id_str}
-WAITING_REJECT_REASON: dict[str, str] = {}
+
+# Active global rejection reason (loaded from DB on startup)
+CURRENT_REJECT_REASON: str | None = INITIAL_REJECT_REASON.strip() or None
 
 # Persistent SQLite + Full RAM Caches
 db_conn: aiosqlite.Connection = None
@@ -296,15 +300,6 @@ def get_all_reviewers() -> list[str]:
     return reviewers
 
 
-def clear_pending_reject_prompts_for_target(target_id: str):
-    stale_reviewers = [
-        rev_id for rev_id, t_id in WAITING_REJECT_REASON.items()
-        if t_id == target_id
-    ]
-    for rev_id in stale_reviewers:
-        WAITING_REJECT_REASON.pop(rev_id, None)
-
-
 def build_review_card_text(alias: str, target_id: str, video_count: int) -> str:
     return (
         f"🆕 <b>NEW USER VERIFICATION</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -341,8 +336,24 @@ async def sync_review_cards(target_id: str, final_text: str):
         await asyncio.gather(*(edit_one(r_id, m_id) for r_id, m_id in cards))
 
 
+async def set_saved_reject_reason(reason: str | None):
+    global CURRENT_REJECT_REASON
+    cleaned = reason.strip() if (reason and reason.strip()) else None
+    CURRENT_REJECT_REASON = cleaned
+    async with db_write_lock:
+        if cleaned is None:
+            await db_conn.execute("DELETE FROM settings WHERE key='reject_reason'")
+        else:
+            await db_conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('reject_reason', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (cleaned,)
+            )
+        await db_conn.commit()
+
+
 async def execute_rejection(caller_id: str, target_id: str, reason: str = None) -> tuple[bool, str]:
-    """Reject a user (with optional reason) and sync all reviewer cards."""
+    """Reject a user immediately with the saved custom reason and sync all reviewer cards."""
     async with REVIEW_LOCKS[target_id]:
         target = USER_CACHE.get(target_id)
         async with db_conn.execute(
@@ -352,7 +363,6 @@ async def execute_rejection(caller_id: str, target_id: str, reason: str = None) 
             video_count = (await c.fetchone())[0]
 
         if video_count == 0:
-            clear_pending_reject_prompts_for_target(target_id)
             return False, "⚠️ This request has already been processed."
 
         if target:
@@ -363,8 +373,6 @@ async def execute_rejection(caller_id: str, target_id: str, reason: str = None) 
             await db_conn.execute("UPDATE users SET approved=0 WHERE user_id=?", (target_id,))
             await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
             await db_conn.commit()
-
-        clear_pending_reject_prompts_for_target(target_id)
 
         safe_reason = html.escape(reason.strip()) if (reason and reason.strip()) else None
 
@@ -460,8 +468,10 @@ async def save_message_mappings(rows: list):
 
 # ================== PERSISTENT ASYNC SQLITE + RAM CACHE ==================
 async def reload_caches():
+    global CURRENT_REJECT_REASON
     USER_CACHE.clear()
     ACTIVE_USERS.clear()
+
     async with db_conn.execute(
         "SELECT user_id, alias, media_count, banned, approved, vip, reviewer, unreachable, COALESCE(last_active, 0) FROM users"
     ) as cursor:
@@ -482,6 +492,13 @@ async def reload_caches():
         USER_CACHE[u_id_str] = data
         if not data["banned"] and data["approved"] and not data["unreachable"]:
             ACTIVE_USERS[u_id_str] = data["last_active"]
+
+    async with db_conn.execute("SELECT value FROM settings WHERE key='reject_reason'") as c:
+        row = await c.fetchone()
+    if row and row[0] and row[0].strip():
+        CURRENT_REJECT_REASON = row[0].strip()
+    else:
+        CURRENT_REJECT_REASON = INITIAL_REJECT_REASON.strip() or None
 
     logging.info(f"RAM Cache Loaded: {len(USER_CACHE)} total users, {len(ACTIVE_USERS)} active reachable users.")
 
@@ -517,6 +534,12 @@ async def init_db():
                 await db_conn.execute(alter_sql)
             except Exception:
                 pass
+
+        # Persistent key-value bot settings (e.g., global rejection reason)
+        await db_conn.execute('''CREATE TABLE IF NOT EXISTS settings (
+                            key TEXT PRIMARY KEY,
+                            value TEXT
+                        )''')
 
         # Ensure Main Admin is always approved and reachable
         await db_conn.execute("UPDATE users SET approved=1, unreachable=0 WHERE user_id=?", (ADMIN_ID,))
@@ -689,7 +712,6 @@ async def admin_action(user_id_str: str, action: str):
             # Automatically revoke moderator permission when a user is banned
             await db_conn.execute("UPDATE users SET banned=1, reviewer=0 WHERE user_id=?", (user_id_str,))
             ACTIVE_USERS.pop(user_id_str, None)
-            WAITING_REJECT_REASON.pop(user_id_str, None)
             if user_id_str in USER_CACHE:
                 USER_CACHE[user_id_str]["banned"] = True
                 USER_CACHE[user_id_str]["reviewer"] = False
@@ -829,6 +851,7 @@ def notify_approved_users(user_ids: list):
 @dp.message(Command(
     "users", "ban", "unban", "unbanall", "approveall",
     "vip", "unvip", "vips", "addmod", "removemod", "mods",
+    "setreason", "reason", "clearreason",
     "broadcast", "pin"
 ))
 async def admin_controls(message: Message):
@@ -837,6 +860,38 @@ async def admin_controls(message: Message):
 
     parts = message.text.split(" ", 1)
     command = parts[0].lower()
+
+    if command == "/setreason":
+        if len(parts) < 2 or not parts[1].strip():
+            return await message.reply(
+                "⚠️ Usage: <code>/setreason Your custom rejection reason here</code>\n"
+                "This reason will automatically be sent to every rejected user."
+            )
+        new_reason = parts[1].strip()
+        if len(new_reason) > 500:
+            return await message.reply("⚠️ Reason is too long (max 500 characters).")
+        await set_saved_reject_reason(new_reason)
+        return await message.reply(
+            "✅ <b>Default Rejection Reason Updated!</b>\n\n"
+            f"📝 <b>Saved Reason:</b> {html.escape(new_reason)}\n\n"
+            "Every rejection will now send this reason automatically."
+        )
+
+    if command == "/reason":
+        if CURRENT_REJECT_REASON:
+            return await message.reply(
+                "📝 <b>Current Rejection Reason:</b>\n"
+                f"{html.escape(CURRENT_REJECT_REASON)}\n\n"
+                "Use <code>/setreason new text</code> to change or <code>/clearreason</code> to remove."
+            )
+        return await message.reply(
+            "ℹ️ No custom rejection reason is currently set.\n"
+            "Use <code>/setreason Your custom text</code> to set one."
+        )
+
+    if command == "/clearreason":
+        await set_saved_reject_reason(None)
+        return await message.reply("✅ Custom rejection reason cleared. Rejections will now use the standard message.")
 
     if command == "/users":
         t, a, p, b, v, m, u = get_stats()
@@ -901,7 +956,6 @@ async def admin_controls(message: Message):
 
         else:
             target["reviewer"] = False
-            WAITING_REJECT_REASON.pop(target_id, None)
             async with db_write_lock:
                 await db_conn.execute("UPDATE users SET reviewer=0 WHERE user_id=?", (target_id,))
                 await db_conn.commit()
@@ -947,7 +1001,6 @@ async def admin_controls(message: Message):
                 await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
                 await db_conn.execute("DELETE FROM review_messages WHERE target_id=?", (target_id,))
                 await db_conn.commit()
-            clear_pending_reject_prompts_for_target(target_id)
             try:
                 await bot.send_message(
                     int(target_id),
@@ -977,7 +1030,6 @@ async def admin_controls(message: Message):
             if not USER_CACHE[uid]["unreachable"]:
                 ACTIVE_USERS[uid] = now
 
-        WAITING_REJECT_REASON.clear()
         async with db_write_lock:
             await db_conn.execute("UPDATE users SET approved=1, last_active=? WHERE approved=0 AND banned=0", (now,))
             await db_conn.execute("DELETE FROM pending_videos")
@@ -1026,39 +1078,17 @@ async def admin_controls(message: Message):
         await message.reply("✅ Pinning message across the lobby.")
 
 
-# ================== SKIP / CANCEL COMMANDS FOR INPUT PROMPTS ==================
-@dp.message(Command("skip", "cancel"))
-async def handle_prompt_commands(message: Message):
+# ================== CANCEL COMMAND ==================
+@dp.message(Command("cancel"))
+async def cancel_command(message: Message):
     if message.chat.type != "private":
         return
 
     user_id_str = str(message.from_user.id)
-    cmd = message.text.split(" ", 1)[0].lower()
-
-    if cmd == "/cancel":
-        cleared = False
-        if user_id_str in WAITING_REJECT_REASON:
-            WAITING_REJECT_REASON.pop(user_id_str, None)
-            cleared = True
-        if user_id_str in WAITING_ALIAS:
-            WAITING_ALIAS.discard(user_id_str)
-            cleared = True
-        if cleared:
-            return await message.reply("↩️ Action cancelled.")
-        return await message.reply("ℹ️ There is no active action to cancel.")
-
-    if cmd == "/skip":
-        if user_id_str not in WAITING_REJECT_REASON:
-            return
-        if not can_review(user_id_str):
-            WAITING_REJECT_REASON.pop(user_id_str, None)
-            return await message.reply("❌ You no longer have Approve/Reject permissions.")
-
-        target_id = WAITING_REJECT_REASON.pop(user_id_str)
-        ok, status_msg = await execute_rejection(user_id_str, target_id, reason=None)
-        if ok:
-            return await message.reply(f"❌ User <code>{target_id}</code> rejected (without a reason).")
-        return await message.reply(status_msg)
+    if user_id_str in WAITING_ALIAS:
+        WAITING_ALIAS.discard(user_id_str)
+        return await message.reply("↩️ Alias change cancelled.")
+    return await message.reply("ℹ️ There is no active action to cancel.")
 
 
 # ================== ALIAS COMMAND (/alias) ==================
@@ -1068,7 +1098,6 @@ async def alias_command(message: Message):
         return
 
     user_id_str = str(message.from_user.id)
-    WAITING_REJECT_REASON.pop(user_id_str, None)
     u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
 
     if u_data["banned"]:
@@ -1101,7 +1130,6 @@ async def start_info(message: Message):
 
     user_id_str = str(message.from_user.id)
     WAITING_ALIAS.discard(user_id_str)
-    WAITING_REJECT_REASON.pop(user_id_str, None)
     u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
 
     if u_data["banned"]:
@@ -1148,7 +1176,7 @@ async def start_info(message: Message):
 async def button_handler(call: CallbackQuery):
     caller_id = str(call.from_user.id)
 
-    # --- APPROVE / REJECT (REJECT OPENS FORCE-REPLY INPUT BOX) ---
+    # --- 1-CLICK APPROVE / REJECT ---
     if call.data.startswith("approve_") or call.data.startswith("reject_"):
         if not can_review(caller_id):
             return await call.answer("❌ Only Admin or Authorized Moderators can do this.", show_alert=True)
@@ -1156,36 +1184,13 @@ async def button_handler(call: CallbackQuery):
         action, target_id = call.data.split("_", 1)
 
         if action == "reject":
-            async with db_conn.execute(
-                "SELECT COUNT(*) FROM pending_videos WHERE user_id=?",
-                (target_id,)
-            ) as c:
-                video_count = (await c.fetchone())[0]
-
-            if video_count == 0:
+            ok, status_msg = await execute_rejection(caller_id, target_id, reason=CURRENT_REJECT_REASON)
+            if not ok:
                 try:
                     await call.message.edit_reply_markup(reply_markup=None)
                 except Exception:
                     pass
-                return await call.answer("⚠️ This request has already been processed.", show_alert=True)
-
-            WAITING_ALIAS.discard(caller_id)
-            WAITING_REJECT_REASON[caller_id] = target_id
-            target = USER_CACHE.get(target_id)
-            target_alias = target["alias"] if target else target_id
-
-            await call.message.answer(
-                f"📝 <b>Enter Rejection Reason</b>\n\n"
-                f"👤 <b>User:</b> {target_alias} (<code>{target_id}</code>)\n\n"
-                f"Type your reason in the box below and send it (it goes directly to the user, not the lobby).\n"
-                f"• Tap /skip to reject without a reason\n"
-                f"• Tap /cancel to abort",
-                reply_markup=ForceReply(
-                    selective=True,
-                    input_field_placeholder="Type rejection reason here..."
-                )
-            )
-            return await call.answer("📝 Type your rejection reason below")
+            return await call.answer(status_msg, show_alert=True)
 
         # --- APPROVE ---
         async with REVIEW_LOCKS[target_id]:
@@ -1225,8 +1230,6 @@ async def button_handler(call: CallbackQuery):
                 )
                 await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
                 await db_conn.commit()
-
-            clear_pending_reject_prompts_for_target(target_id)
 
             if target:
                 asyncio.create_task(update_user_activity(target_id, increment=len(video_rows)))
@@ -1269,7 +1272,6 @@ async def button_handler(call: CallbackQuery):
     back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="back_start")]])
 
     if call.data == "choose_alias":
-        WAITING_REJECT_REASON.pop(user_id_str, None)
         WAITING_ALIAS.add(user_id_str)
         await call.message.answer(
             f"✏️ <b>Choose Your Alias</b>\n\n"
@@ -1340,28 +1342,6 @@ async def handle_media(message: Message):
     user = await ensure_user(user_id_str, first_name)
     if user["banned"]:
         return
-
-    # --- HANDLE REJECTION REASON INPUT (ADMIN / MODERATOR) ---
-    if user_id_str in WAITING_REJECT_REASON:
-        if not can_review(user_id_str):
-            WAITING_REJECT_REASON.pop(user_id_str, None)
-            return await message.reply("❌ You no longer have Approve/Reject permissions.")
-
-        if not message.text or not message.text.strip():
-            return await message.reply("⚠️ Please send a text reason, or tap /skip (no reason) or /cancel.")
-
-        reason_text = message.text.strip()
-        if len(reason_text) > 500:
-            return await message.reply("⚠️ Reason is too long (max 500 characters). Please send a shorter reason:")
-
-        target_id = WAITING_REJECT_REASON.pop(user_id_str)
-        ok, status_msg = await execute_rejection(user_id_str, target_id, reason=reason_text)
-        if ok:
-            return await message.reply(
-                f"❌ User <code>{target_id}</code> rejected!\n"
-                f"📝 <b>Reason sent:</b> {html.escape(reason_text)}"
-            )
-        return await message.reply(status_msg)
 
     # --- HANDLE NEW ALIAS INPUT ---
     if user_id_str in WAITING_ALIAS:
