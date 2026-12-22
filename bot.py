@@ -30,7 +30,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN = "9205567853:AAHWFirEF9-i9kfBt4oY0ElN0DpEdJAqcJU"
+BOT_TOKEN="9238424736:AAEZgEjIjqt3ZTMdOCSUyBbPnaegiccx8bY"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
