@@ -30,7 +30,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN="9238424736:AAEZgEjIjqt3ZTMdOCSUyBbPnaegiccx8bY"
+BOT_TOKEN = "9238424736:AAEZgEjIjqt3ZTMdOCSUyBbPnaegiccx8bY"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
@@ -60,6 +60,8 @@ ALBUMS = {}
 USER_LOCKS = defaultdict(asyncio.Lock)
 REVIEW_LOCKS = defaultdict(asyncio.Lock)
 WAITING_ALIAS = set()
+# {reviewer_id_str: {"target_id": str, "prompt_msg_id": int | None}}
+WAITING_REJECT_REASON: dict[str, dict] = {}
 
 # Persistent SQLite + Full RAM Caches
 db_conn: aiosqlite.Connection = None
@@ -278,7 +280,7 @@ class BroadcastEngine:
 broadcast_engine = BroadcastEngine(num_workers=WORKER_POOL_SIZE)
 
 
-# ================== REVIEWER / PERMISSION HELPERS ==================
+# ================== REVIEWER / REJECTION HELPERS ==================
 def can_review(user_id_str: str) -> bool:
     if user_id_str == ADMIN_ID:
         return True
@@ -292,6 +294,15 @@ def get_all_reviewers() -> list[str]:
         if uid != ADMIN_ID and u["reviewer"] and not u["banned"] and not u["unreachable"]:
             reviewers.append(uid)
     return reviewers
+
+
+def clear_pending_reject_prompts_for_target(target_id: str):
+    stale_reviewers = [
+        rev_id for rev_id, state in WAITING_REJECT_REASON.items()
+        if state.get("target_id") == target_id
+    ]
+    for rev_id in stale_reviewers:
+        WAITING_REJECT_REASON.pop(rev_id, None)
 
 
 def build_review_card_text(alias: str, target_id: str, video_count: int) -> str:
@@ -328,6 +339,64 @@ async def sync_review_cards(target_id: str, final_text: str):
 
     if cards:
         await asyncio.gather(*(edit_one(r_id, m_id) for r_id, m_id in cards))
+
+
+async def execute_rejection(caller_id: str, target_id: str, reason: str = None) -> tuple[bool, str]:
+    """User ko reject karta hai (optional reason ke sath) aur sab review cards sync karta hai."""
+    async with REVIEW_LOCKS[target_id]:
+        target = USER_CACHE.get(target_id)
+        async with db_conn.execute(
+            "SELECT COUNT(*) FROM pending_videos WHERE user_id=?",
+            (target_id,)
+        ) as c:
+            video_count = (await c.fetchone())[0]
+
+        if video_count == 0:
+            clear_pending_reject_prompts_for_target(target_id)
+            return False, "⚠️ Ye request pehle hi process ho chuki hai."
+
+        if target:
+            target["approved"] = False
+        ACTIVE_USERS.pop(target_id, None)
+
+        async with db_write_lock:
+            await db_conn.execute("UPDATE users SET approved=0 WHERE user_id=?", (target_id,))
+            await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
+            await db_conn.commit()
+
+        clear_pending_reject_prompts_for_target(target_id)
+
+        safe_reason = html.escape(reason.strip()) if (reason and reason.strip()) else None
+
+        if safe_reason:
+            user_msg = (
+                "❌ <b>Verification Rejected!</b>\n\n"
+                f"📝 <b>Reason:</b> {safe_reason}\n\n"
+                "Please send <b>10 videos</b> again to get approved into the Lobby."
+            )
+        else:
+            user_msg = (
+                "❌ <b>Verification Rejected!</b>\n\n"
+                "Please send <b>10 videos</b> to get approved into the Lobby."
+            )
+
+        try:
+            await bot.send_message(int(target_id), user_msg)
+        except Exception:
+            pass
+
+        caller_user = USER_CACHE.get(caller_id)
+        actor_label = "Admin" if caller_id == ADMIN_ID else (
+            f"{caller_user['alias']} (<code>{caller_id}</code>)" if caller_user else f"<code>{caller_id}</code>"
+        )
+        target_alias = target["alias"] if target else "User"
+        base_card = build_review_card_text(target_alias, target_id, video_count)
+
+        reason_line = f"\n📝 <b>Reason:</b> {safe_reason}" if safe_reason else ""
+        final_card = f"{base_card}\n\n❌ <b>STATUS: REJECTED</b>\n👮 <b>By:</b> {actor_label}{reason_line}"
+        asyncio.create_task(sync_review_cards(target_id, final_card))
+
+        return True, "❌ User Rejected!"
 
 
 # ================== IN-MEMORY REPLY CACHE HELPERS ==================
@@ -456,7 +525,6 @@ async def init_db():
                             caption TEXT
                         )''')
 
-        # Review cards ko track karne ke liye taake sab mods ke buttons ek sath sync hon
         await db_conn.execute('''CREATE TABLE IF NOT EXISTS review_messages (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             target_id TEXT,
@@ -611,9 +679,9 @@ async def admin_action(user_id_str: str, action: str):
     now = time.time()
     async with db_write_lock:
         if action == "ban":
-            # Ban hone par mod permission bhi khud khatam ho jayegi
             await db_conn.execute("UPDATE users SET banned=1, reviewer=0 WHERE user_id=?", (user_id_str,))
             ACTIVE_USERS.pop(user_id_str, None)
+            WAITING_REJECT_REASON.pop(user_id_str, None)
             if user_id_str in USER_CACHE:
                 USER_CACHE[user_id_str]["banned"] = True
                 USER_CACHE[user_id_str]["reviewer"] = False
@@ -825,6 +893,7 @@ async def admin_controls(message: Message):
 
         else:
             target["reviewer"] = False
+            WAITING_REJECT_REASON.pop(target_id, None)
             async with db_write_lock:
                 await db_conn.execute("UPDATE users SET reviewer=0 WHERE user_id=?", (target_id,))
                 await db_conn.commit()
@@ -870,6 +939,7 @@ async def admin_controls(message: Message):
                 await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
                 await db_conn.execute("DELETE FROM review_messages WHERE target_id=?", (target_id,))
                 await db_conn.commit()
+            clear_pending_reject_prompts_for_target(target_id)
             try:
                 await bot.send_message(
                     int(target_id),
@@ -899,6 +969,7 @@ async def admin_controls(message: Message):
             if not USER_CACHE[uid]["unreachable"]:
                 ACTIVE_USERS[uid] = now
 
+        WAITING_REJECT_REASON.clear()
         async with db_write_lock:
             await db_conn.execute("UPDATE users SET approved=1, last_active=? WHERE approved=0 AND banned=0", (now,))
             await db_conn.execute("DELETE FROM pending_videos")
@@ -954,6 +1025,7 @@ async def alias_command(message: Message):
         return
 
     user_id_str = str(message.from_user.id)
+    WAITING_REJECT_REASON.pop(user_id_str, None)
     u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
 
     if u_data["banned"]:
@@ -989,6 +1061,7 @@ async def start_info(message: Message):
 
     user_id_str = str(message.from_user.id)
     WAITING_ALIAS.discard(user_id_str)
+    WAITING_REJECT_REASON.pop(user_id_str, None)
     u_data = await ensure_user(user_id_str, message.from_user.first_name or "Anonymous")
 
     if u_data["banned"]:
@@ -1033,13 +1106,78 @@ async def start_info(message: Message):
 # ================== INLINE BUTTONS (ADMIN + MOD REVIEW + LOBBY) ==================
 @dp.callback_query()
 async def button_handler(call: CallbackQuery):
+    caller_id = str(call.from_user.id)
+
+    # --- REJECT WITHOUT REASON ---
+    if call.data.startswith("rejectnow_"):
+        if not can_review(caller_id):
+            WAITING_REJECT_REASON.pop(caller_id, None)
+            return await call.answer("❌ Only Admin or Authorized Moderators can do this.", show_alert=True)
+
+        target_id = call.data.split("_", 1)[1]
+        WAITING_REJECT_REASON.pop(caller_id, None)
+        ok, status_msg = await execute_rejection(caller_id, target_id, reason=None)
+
+        try:
+            await call.message.edit_text(
+                f"❌ User <code>{target_id}</code> rejected (without reason)." if ok else status_msg,
+                reply_markup=None
+            )
+        except Exception:
+            pass
+        return await call.answer(status_msg, show_alert=True)
+
+    # --- CANCEL REJECTION ---
+    if call.data == "cancel_reject":
+        WAITING_REJECT_REASON.pop(caller_id, None)
+        try:
+            await call.message.edit_text("↩️ Rejection cancelled.", reply_markup=None)
+        except Exception:
+            pass
+        return await call.answer("Cancelled")
+
+    # --- APPROVE / REJECT (STEP 1 FOR REJECT: ASK REASON) ---
     if call.data.startswith("approve_") or call.data.startswith("reject_"):
-        caller_id = str(call.from_user.id)
         if not can_review(caller_id):
             return await call.answer("❌ Only Admin or Authorized Moderators can do this.", show_alert=True)
 
         action, target_id = call.data.split("_", 1)
 
+        if action == "reject":
+            async with db_conn.execute(
+                "SELECT COUNT(*) FROM pending_videos WHERE user_id=?",
+                (target_id,)
+            ) as c:
+                video_count = (await c.fetchone())[0]
+
+            if video_count == 0:
+                try:
+                    await call.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                return await call.answer("⚠️ Ye request pehle hi process ho chuki hai.", show_alert=True)
+
+            WAITING_ALIAS.discard(caller_id)
+            target = USER_CACHE.get(target_id)
+            target_alias = target["alias"] if target else target_id
+
+            reject_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⚡ Reject Without Reason", callback_data=f"rejectnow_{target_id}")],
+                [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_reject")]
+            ])
+            prompt_msg = await call.message.answer(
+                f"📝 <b>Reject Reason likhein</b>\n\n"
+                f"👤 <b>User:</b> {target_alias} (<code>{target_id}</code>)\n\n"
+                f"Ab message mein reason type karke bhejein (ye seedha user ko chala jayega, lobby mein broadcast nahi hoga):",
+                reply_markup=reject_kb
+            )
+            WAITING_REJECT_REASON[caller_id] = {
+                "target_id": target_id,
+                "prompt_msg_id": prompt_msg.message_id
+            }
+            return await call.answer("📝 Reason likh kar bhejein")
+
+        # --- APPROVE ---
         async with REVIEW_LOCKS[target_id]:
             target = USER_CACHE.get(target_id)
             async with db_conn.execute(
@@ -1048,7 +1186,6 @@ async def button_handler(call: CallbackQuery):
             ) as c:
                 video_rows = await c.fetchall()
 
-            # Agar kisi aur mod/admin ne pehle hi approve/reject kar diya ho
             if not video_rows:
                 try:
                     await call.message.edit_reply_markup(reply_markup=None)
@@ -1063,77 +1200,56 @@ async def button_handler(call: CallbackQuery):
             target_alias = target["alias"] if target else "User"
             base_card = build_review_card_text(target_alias, target_id, len(video_rows))
 
-            if action == "approve":
-                now = time.time()
-                if target:
-                    target["approved"] = True
-                    target["unreachable"] = False
-                    target["last_active"] = now
-                    if not target["banned"]:
-                        ACTIVE_USERS[target_id] = now
+            now = time.time()
+            if target:
+                target["approved"] = True
+                target["unreachable"] = False
+                target["last_active"] = now
+                if not target["banned"]:
+                    ACTIVE_USERS[target_id] = now
 
-                async with db_write_lock:
-                    await db_conn.execute(
-                        "UPDATE users SET approved=1, unreachable=0, last_active=? WHERE user_id=?",
-                        (now, target_id)
-                    )
-                    await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
-                    await db_conn.commit()
+            async with db_write_lock:
+                await db_conn.execute(
+                    "UPDATE users SET approved=1, unreachable=0, last_active=? WHERE user_id=?",
+                    (now, target_id)
+                )
+                await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
+                await db_conn.commit()
 
-                if target:
-                    asyncio.create_task(update_user_activity(target_id, increment=len(video_rows)))
-                    header_text = format_header(target["alias"], target["vip"])
+            clear_pending_reject_prompts_for_target(target_id)
 
-                    media_group = []
-                    for i, (f_id, cap) in enumerate(video_rows[:10]):
-                        caption = f"{header_text}\n{cap}" if (i == 0 and cap) else (header_text if i == 0 else "")
-                        media_group.append(InputMediaVideo(media=f_id, caption=caption))
+            if target:
+                asyncio.create_task(update_user_activity(target_id, increment=len(video_rows)))
+                header_text = format_header(target["alias"], target["vip"])
 
-                    broadcast_to_lobby(
-                        target_id,
-                        bot.send_media_group,
-                        rate_cost=max(1, len(media_group)),
-                        media=media_group
-                    )
+                media_group = []
+                for i, (f_id, cap) in enumerate(video_rows[:10]):
+                    caption = f"{header_text}\n{cap}" if (i == 0 and cap) else (header_text if i == 0 else "")
+                    media_group.append(InputMediaVideo(media=f_id, caption=caption))
 
-                try:
-                    await bot.send_message(
-                        int(target_id),
-                        "🎉 <b>Approved! Welcome to the Media Lobby!</b>\n\n"
-                        "You are now inside the Lobby. You can send and receive media freely.",
-                        reply_markup=get_main_menu()
-                    )
-                except Exception:
-                    pass
+                broadcast_to_lobby(
+                    target_id,
+                    bot.send_media_group,
+                    rate_cost=max(1, len(media_group)),
+                    media=media_group
+                )
 
-                final_card = f"{base_card}\n\n✅ <b>STATUS: APPROVED</b>\n👮 <b>By:</b> {actor_label}"
-                asyncio.create_task(sync_review_cards(target_id, final_card))
-                return await call.answer("✅ User Approved!", show_alert=True)
+            try:
+                await bot.send_message(
+                    int(target_id),
+                    "🎉 <b>Approved! Welcome to the Media Lobby!</b>\n\n"
+                    "You are now inside the Lobby. You can send and receive media freely.",
+                    reply_markup=get_main_menu()
+                )
+            except Exception:
+                pass
 
-            elif action == "reject":
-                if target:
-                    target["approved"] = False
-                ACTIVE_USERS.pop(target_id, None)
+            final_card = f"{base_card}\n\n✅ <b>STATUS: APPROVED</b>\n👮 <b>By:</b> {actor_label}"
+            asyncio.create_task(sync_review_cards(target_id, final_card))
+            return await call.answer("✅ User Approved!", show_alert=True)
 
-                async with db_write_lock:
-                    await db_conn.execute("UPDATE users SET approved=0 WHERE user_id=?", (target_id,))
-                    await db_conn.execute("DELETE FROM pending_videos WHERE user_id=?", (target_id,))
-                    await db_conn.commit()
-
-                try:
-                    await bot.send_message(
-                        int(target_id),
-                        "❌ <b>Verification Rejected!</b>\n\n"
-                        "Please send <b>10 videos</b> to get approved into the Lobby."
-                    )
-                except Exception:
-                    pass
-
-                final_card = f"{base_card}\n\n❌ <b>STATUS: REJECTED</b>\n👮 <b>By:</b> {actor_label}"
-                asyncio.create_task(sync_review_cards(target_id, final_card))
-                return await call.answer("❌ User Rejected!", show_alert=True)
-
-    user_id_str = str(call.from_user.id)
+    # --- NORMAL USER BUTTONS ---
+    user_id_str = caller_id
     u_data = await ensure_user(user_id_str, call.from_user.first_name or "Anonymous")
     if u_data["banned"]:
         return await call.answer("❌ You are blocked.", show_alert=True)
@@ -1143,6 +1259,7 @@ async def button_handler(call: CallbackQuery):
     back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="back_start")]])
 
     if call.data == "choose_alias":
+        WAITING_REJECT_REASON.pop(user_id_str, None)
         WAITING_ALIAS.add(user_id_str)
         cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_alias")]
@@ -1224,6 +1341,41 @@ async def handle_media(message: Message):
     user = await ensure_user(user_id_str, first_name)
     if user["banned"]:
         return
+
+    # --- HANDLE REJECTION REASON INPUT (ADMIN / MODERATOR) ---
+    if user_id_str in WAITING_REJECT_REASON:
+        if not can_review(user_id_str):
+            WAITING_REJECT_REASON.pop(user_id_str, None)
+            return await message.reply("❌ Aapke paas ab Approve/Reject ki permission nahi hai.")
+
+        if not message.text or not message.text.strip():
+            return await message.reply("⚠️ Please send a text reason (ya upar diye gaye Cancel / Reject Without Reason buttons use karein).")
+
+        reason_text = message.text.strip()
+        if len(reason_text) > 500:
+            return await message.reply("⚠️ Reason bohot lamba hai (max 500 characters). Thoda short likh kar bhejein:")
+
+        state = WAITING_REJECT_REASON.pop(user_id_str)
+        target_id = state["target_id"]
+        prompt_msg_id = state.get("prompt_msg_id")
+
+        if prompt_msg_id:
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=int(user_id_str),
+                    message_id=prompt_msg_id,
+                    reply_markup=None
+                )
+            except Exception:
+                pass
+
+        ok, status_msg = await execute_rejection(user_id_str, target_id, reason=reason_text)
+        if ok:
+            return await message.reply(
+                f"❌ User <code>{target_id}</code> rejected!\n"
+                f"📝 <b>Reason sent:</b> {html.escape(reason_text)}"
+            )
+        return await message.reply(status_msg)
 
     # --- HANDLE NEW ALIAS INPUT ---
     if user_id_str in WAITING_ALIAS:
